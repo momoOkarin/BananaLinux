@@ -1,0 +1,48 @@
+#!/bin/bash
+# perf/queue16.sh : what the 3D of a capture frame still costs the emulator's thread (BIN = the capture branch), settings
+# only, from boot under Pokémon White's path (the overlay), the clock pinned at 1608 MHz, from at most 60 C (50 in
+# fast-forward) after the soak, 15 s to settle and 25 s read; one run of each setting in turn, PASSES times:
+#   def    the defaults: one render thread woken at a frame's start; the emulator's thread draws bins itself, instead of
+#          waiting, once a render thread has converted the frame (render.gengis_help=1)
+#   wake3  render.gengis_wake=3: the three render threads at each frame's start
+#   help0  render.gengis_help=0: the emulator's thread waits for its bins
+#   both   the two together
+# (the game's own, empty save and state folders: by the ROM's path the kit would load Pokémon White's resume state)
+#   env BIN=cap4 GAMES="zeldaph" MODES="ns ff" PASSES=2
+cd /e/bananaos/.ref/perf
+BIN=${BIN:-cap4}
+GAMES=${GAMES:-zeldaph}
+MODES=${MODES:-"ns ff"}
+PASSES=${PASSES:-1}
+K=/data/bananads/prof
+S="ssh -i $HOME/.ssh/id_ed25519 -o BatchMode=yes root@192.168.5.12"
+SCP="scp -q -i $HOME/.ssh/id_ed25519 -o BatchMode=yes"
+NS="cpugov.min_khz=1608000 cpugov.max_khz=1608000 kms.stats=120 wifi.dns=off rtc.fixed=2026-12-19_20:00:00"
+FF="kms.ff_speed=3 kms.ff_auto=1 cpugov.min_khz=1608000 cpugov.max_khz=1608000 kms.stats=120 wifi.dns=off rtc.fixed=2026-12-19_20:00:00"
+empty() {  # the kit's own save and state folders of the two games, emptied (literal paths)
+    $S "rm -rf /data/bananads/prof/saves-zeldaph /data/bananads/prof/states-zeldaph /data/bananads/prof/saves-mphunters /data/bananads/prof/states-mphunters; mkdir -p /data/bananads/prof/bin /data/bananads/prof/roms /data/bananads/prof/out /data/bananads/prof/saves /data/bananads/prof/states /data/bananads/prof/scratch /data/bananads/prof/logs /data/bananads/prof/saves-zeldaph /data/bananads/prof/states-zeldaph /data/bananads/prof/saves-mphunters /data/bananads/prof/states-mphunters"
+}
+empty
+[ -f push/$BIN ] && $SCP push/$BIN root@192.168.5.12:$K/bin/$BIN
+for g in $GAMES; do $S "[ -f $K/roms/$g.nds ]" || $SCP "../roms/regress/$g.nds" root@192.168.5.12:$K/roms/$g.nds; done
+$S "chmod 755 $K/bin/$BIN; sha256sum $K/bin/$BIN | cut -c1-16"
+for g in $GAMES; do
+    empty
+    export OVERLAY="$K/roms/$g.nds"
+    for ((p = 1; p <= PASSES; p++)); do
+        for v in "def:" "wake3:render.gengis_wake=3" "help0:render.gengis_help=0" "both:render.gengis_wake=3 render.gengis_help=0"; do
+            n=${v%%:*}; x=${v#*:}
+            for mode in $MODES; do
+                r="p16-$g-$mode-$n-p$p"
+                if [ $mode = ff ]; then TMAX=500 SOAK=30 bash dev.sh $BIN "$r" 25 15 $FF $x "BANANADS_SAVE_DIR=$K/saves-$g" "BANANADS_STATE_DIR=$K/states-$g" > /dev/null 2>&1
+                else TMAX=600 SOAK=30 bash dev.sh $BIN "$r" 25 15 $NS $x "BANANADS_SAVE_DIR=$K/saves-$g" "BANANADS_STATE_DIR=$K/states-$g" > /dev/null 2>&1; fi
+                echo "=== $g $mode $n pass $p"
+                python sum1.py "$r" | sed -n '1,4p' | cut -c1-300
+            done
+        done
+    done
+    empty
+done
+unset OVERLAY
+$S "echo mounts left: \$(grep -c nds/P.Pokemon /proc/mounts) \$(grep -c usr/bin/bananads /proc/mounts); ls /data/banana/bananads.env 2>&1 | head -1"
+echo QUEUE16_DONE
