@@ -1,7 +1,7 @@
 From cc67b4141f4e46d837bc90cd4c5961077f28d6a7 Mon Sep 17 00:00:00 2001
 From: BananaDS <bananads@localhost>
 Date: Sat, 19 Dec 2026 16:00:00 +0000
-Subject: [PATCH 23/33] emu/docs: render.2d_skip_a on by default (draft: no
+Subject: [PATCH 23/37] emu/docs: render.2d_skip_a on by default (draft: no
  issue number yet)
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8

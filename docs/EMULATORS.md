@@ -261,14 +261,15 @@ handhelds themselves.
   (41 once the SoC is warm), and the panels show fewer, evenly spread frames, about 25-30. The emulation is the
   same in every case: the sound is byte for byte what it is with the settings off.
 - **FPS counter** (`kms.fps` in bananads.conf, or F + Y; on by itself while fast-forwarding): the emulator's frames
-  a second ("emu"), with the game's own 3D frames a second before them when the game draws 3D at fewer than the
-  emulator's (Pokémon White's map: "30 FPS  emu 60", a 3D frame every other DS frame). Since 0.8.0.5 each number
-  is a line through the last two seconds of the emulator's own frame times, and a tenth changes by two at a time:
-  at normal speed it stands at 60.0 (before, the last half second's frames were doubled, so a steady 60 read 58.0,
-  60.0 and 62.0 from one reading to the next). The card is as long as its words (before, a fixed length: on the
-  RG DS Plus's top panel 189 pixels for "60.0 FPS" and 336 with its fast-forward mark at the far end; 137 and 251
-  now). At normal speed the emulator runs one DS frame a panel refresh (`kms.pace`): its rate is the panels', never
-  above it.
+  a second, always labelled "emu", with the game's own 3D frames a second before them when the game draws 3D at
+  fewer than the emulator's (Pokémon White's map: "30 FPS  emu 60", a 3D frame every other DS frame; "emu 60.0"
+  where it doesn't). Since 0.8.0.5 each number is a line through the last two seconds of the emulator's own frame
+  times, and a tenth changes by two at a time: at normal speed it stands at 60.0 (before, the last half second's
+  frames were doubled, so a steady 60 read 58.0, 60.0 and 62.0 from one reading to the next). Since 0.8.0.6 it has no
+  card: the words alone over the game's picture, each with a dark outline (before 0.8.0.5 a black bar of a fixed
+  length: on the RG DS Plus's top panel 189 pixels for "60.0 FPS" and 336 with its fast-forward mark at the far end;
+  as long as its words in 0.8.0.5, 137 and 251). At normal speed the emulator runs one DS frame a panel refresh
+  (`kms.pace`): its rate is the panels', never above it.
 - **Clocks**: its own governor: under `banana-perf superdrastic`'s `performance` governor it lowers
   `scaling_max_freq` a step at a time while the game keeps the DS's pace, steps up as soon as it falls a frame
   behind (and keeps off that clock for a while, remembered per game in `/data/bananads/cpugov`), and puts it back on

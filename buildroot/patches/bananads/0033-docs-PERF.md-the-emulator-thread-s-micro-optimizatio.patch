@@ -1,7 +1,7 @@
 From c9217c82e127baafb0e4efdc70553b79d0a3e547 Mon Sep 17 00:00:00 2001
 From: BananaDS <bananads@localhost>
 Date: Sat, 19 Dec 2026 16:00:00 +0000
-Subject: [PATCH 33/33] docs/PERF.md: the emulator thread's micro-optimizations
+Subject: [PATCH 33/37] docs/PERF.md: the emulator thread's micro-optimizations
  measured again, five runs of each setting (draft: no issue number yet)
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8

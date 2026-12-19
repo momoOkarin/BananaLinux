@@ -1,7 +1,7 @@
 From 9d889765649e89ab29e81e5a2b98a0b8efb6cf05 Mon Sep 17 00:00:00 2001
 From: BananaDS <bananads@localhost>
 Date: Sat, 19 Dec 2026 16:00:00 +0000
-Subject: [PATCH 21/33] Frontend: kms.autoskip, kms.ff_render=idle's rule at
+Subject: [PATCH 21/37] Frontend: kms.autoskip, kms.ff_render=idle's rule at
  normal speed (off by default)
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8

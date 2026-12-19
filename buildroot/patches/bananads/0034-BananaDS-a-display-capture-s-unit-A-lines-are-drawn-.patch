@@ -1,0 +1,862 @@
+From 1e4cf2aa50f7dfc5e76da083e235a1ed39fdd7d4 Mon Sep 17 00:00:00 2001
+From: BananaDS <bananads@localhost>
+Date: Sat, 19 Dec 2026 16:00:00 +0000
+Subject: [PATCH 34/37] BananaDS: a display capture's unit A lines are drawn
+ natively on the emulator's thread, the screen's by the 2D thread
+ (render.cap_native) (draft: no issue number yet)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Zelda: Phantom Hourglass and Metroid Prime Hunters capture the display in every frame (DISPCAPCNT: the DS copies each
+scanline of engine A's picture into VRAM as it is scanned out). The 2D engine hands its lines to the 2D thread and goes
+on; a line a capture reads cannot be handed over, and until now it was drawn whole on the emulator's thread, at the
+line's time, after the 2D thread had been drained: the 4x line (16 quarter composites, 4 KB written to the framebuffer),
+of which the capture reads the first 256 pixels. The frontend helped none: a frame with a capture pending was always
+drawn and waited for. On the RG DS Plus that was 52% and 67% of the emulator's thread, 38.8 and 45.8 emulated frames a
+second at normal speed (0.8.0.4's slow motion), 38 and 45 in fast-forward.
+- gpu2d: a second renderer of unit A (Rend2D_A0) reads the GPU's memory and draws the native line alone into CapLine;
+  the capture takes that. Unit A's lines for the screen stay the 2D thread's (the job is no longer OnlyB); nothing is
+  drained or invalidated for a capture; the sprite lines the captured lines composite are made the same way. A frame
+  that is not drawn (kms.ff_draw, kms.autoskip) makes its captured lines alone, its memory changes reaching the 2D
+  thread in a job at VBlank. render.cap_verify (a check): the old way too, the native line against quarter 0 of it,
+  counted as "cap-native" in [2d-verify] lines.
+- Gengis: a frame a display capture reads has its 3D started at line 215 as a drawn frame has (asked for at line 0 with
+  the lazy start, the render threads could not keep up and the emulator's thread drew bins itself: 2-3 ms a frame).
+- Emu::cap_native(); the frontend neither forces a frame's drawing for a capture nor waits for the drawn one before it.
+- video_headless: headless.vram_hash=<file> (a hash of the VRAM banks, the palette and OAM after every frame) and
+  headless.undraw_every=N (frames not drawn, with the lazy 3D start): the tests of this change.
+- docs/SETTINGS.md: render.cap_native, render.cap_verify, the two headless keys; render.2d_thread and render.cap_unit_a
+  reworded.
+Measured on the handheld, from boot (the title and the demo that follows it): Phantom Hourglass at normal speed
+38.8 -> 56.6 emulated frames a second (60 through its light scenes, 49-55 in the heaviest: every captured frame has a
+complete 4x raster for its rows, and the emulator's thread waits for them), in fast-forward 3x 38 -> 52-62; Hunters
+45.8 -> 58.9 at normal speed and 45 -> 145 in fast-forward.
+Exact: under qemu-user, Pokémon White against the reference hashes; in both games with render.cap_native off and on,
+the main RAM, the VRAM and the sound of 1,500 frames the same byte for byte, and the pictures; the release binary's run
+against this build's; a frame not drawn against every frame drawn; a savestate saved and loaded back. On the handheld
+render.cap_verify: 196,608 lines checked in Phantom Hourglass, 65,536 in Hunters, 0 differ.
+---
+ bananads/docs/SETTINGS.md        |   8 +-
+ bananads/gpu2d/GPU2D_Banana.cpp  |  20 +-
+ bananads/gpu2d/GPU2D_Banana.h    |   7 +
+ bananads/gpu2d/GPU_Banana.cpp    | 313 ++++++++++++++++++++++++++++++-
+ bananads/gpu2d/GPU_Banana.h      |  25 +++
+ bananads/src/emu.cpp             |  30 +++
+ bananads/src/emu.h               |   8 +-
+ bananads/src/ffdraw.h            |   4 +-
+ bananads/src/frontend_kms.cpp    |  13 +-
+ bananads/src/gengis_renderer.cpp |   8 +-
+ bananads/src/video_headless.cpp  |  27 +++
+ 11 files changed, 445 insertions(+), 18 deletions(-)
+
+diff --git a/bananads/docs/SETTINGS.md b/bananads/docs/SETTINGS.md
+index afddf34..c8ec0b1 100644
+--- a/bananads/docs/SETTINGS.md
++++ b/bananads/docs/SETTINGS.md
+@@ -67,7 +67,7 @@ key can also come from the environment as `BANANADS_<KEY>` (dots become undersco
+ | `render.gx_dmatime` | `on` | with `render.gx_dmarun`, `Run9GX`'s main RAM burst timing takes 4 units at a time (one 32-bit read of the burst table, the 4 entries summed) while none of the 4 ends the table, each is under 64, they are within the call's limit and their sum leaves the ARM9 timestamp below the target, then unit by unit as before (patches/melonds/0082). Exact (the unit loop would take the same 4 without a stop or a change of table). `MELONDS_GXDMATIME=0` turns it off. |
+ | `render.geom_fast` | `on` | the 3D geometry engine's fast paths (patches/melonds/0011): the GX command ports and the GX FIFO port reached first, with the FIFO write inline; `GPU3D::Run` with each command's FIFO read, DMA and IRQ checks and cycle accounting inline; NEON for the matrix commands, the clip matrix and the vertex transform (s32 x s32 -> s64, then >> 12, as the C code); clipping only against the planes a polygon's vertices are outside of; one division per axis for a vertex's screen position; a strip's shared vertices keep the previous polygon's Z. Exact (the same vertices, polygons, GXSTAT, FIFO timing and matrix and test results). `MELONDS_GEOMFAST=0` turns it off |
+ | `render.2d` | `banana` | the 2D renderer: `banana` (the Banana 2D engine, gpu2d/: melonDS's picture, pixel for pixel, in about a third of the time) or `melonds` (melonDS's own) |
+-| `render.2d_thread` | `off` (`on` at `render.scale=2`) | `on` draws the Banana 2D engine's lines (`render.2d=banana`) on a thread of their own (`bananads-2d`), the same pictures: the emulator's thread only snapshots each line (its registers, the 3D layer's line, and the VRAM, palette and OAM changes since the last line, through a copy log) and waits for the thread at the end of the frame. While display capture is on (a game's DISPCAPCNT), that frame's lines are drawn on the emulator's thread, as with `off`. It logs what it did when the game quits (`[2d]`) |
++| `render.2d_thread` | `off` (`on` at `render.scale=2`) | `on` draws the Banana 2D engine's lines (`render.2d=banana`) on a thread of their own (`bananads-2d`), the same pictures: the emulator's thread only snapshots each line (its registers, the 3D layer's line, and the VRAM, palette and OAM changes since the last line, through a copy log) and waits for the thread at the end of the frame. While display capture is on (a game's DISPCAPCNT), the lines the capture reads of unit A are drawn on the emulator's thread: natively, by a second renderer, the lines for the screen staying the 2D thread's (`render.cap_native`, the default); with that `off`, that frame's lines on the emulator's thread, as with `off` here. It logs what it did when the game quits (`[2d]`) |
+ | `render.2d_fence_wait` | `block` | how the other threads wait for the 2D thread (`render.2d_thread`): a frame's fence (`render.2d_lazy`: the KMS presenter before it shows a slot, the emulator's thread at a frame's end and at line 215), a drain (savestates, capture), a full job ring or copy log. `spin` (the default, as before): a `sched_yield` loop, which `/proc` counts as busy, and which from the presenter (`SCHED_FIFO`) keeps its core from every other thread until the 2D thread catches up. `block`: on a condition variable the 2D thread signals after a job while someone waits. Same pictures. `prof.hz`'s report gives the emulator's thread's share in these waits |
+ | `render.2d_fast` | `on` | the Banana 2D engine's fast paths (`render.2d=banana`, on either thread of `render.2d_thread`): NEON (aarch64) for the output stage (master brightness, 6-to-8-bit expansion, display modes 2-3), 16-colour text BGs (palette lookups with `tbl`, 8 pixels per `st4`), 256-colour text BGs, direct-colour bitmaps, colour effects (blending, brightness) and sprite resolving; the 3D layer read by the compositor without a pass of its own; affine BGs 4 pixels per step; per-line sprite lists; partial clears of the sprite line. `off`: the portable code. The same pixels either way. Also `BANANADS_RENDER_2D_FAST=off` |
+ | `render.3d_share` | `on` | at `render.scale=2` with Gengis, the 2D thread reads Gengis's rows of the 3D frame instead of a 4 KB copy of each line's quarters (Gengis keeps two frames' rows). Exact: the same frames and audio |
+@@ -81,7 +81,9 @@ key can also come from the environment as `BANANADS_<KEY>` (dots become undersco
+ | `render.2d_verify` | `off` | tests: the Banana 2D engine's 3x/4x fast paths checked on every line against the reference way (the 3D layer composited through `BGLine(0)` + `ApplyWindow` under windows; a row `render.2d_out_skip` didn't write against a fresh one; a `render.2d_skip_a` cache hit against the line drawn the reference way, all 3x/4x quarters), the differing lines counted in `[2d-verify]` log lines. Slow (reads the scanout buffers back) |
+ | `render.2d_test_delay` | `0` | tests only: with `render.2d_thread`, the 2D thread sleeps this many microseconds after each job, so it falls behind and the job ring fills every frame: the checks then reach the ring's full path (e.g. 150 under qemu: Mario Kart DS's scene waits on a full ring ~330k times in 2100 frames). The same pictures, slower |
+ | `render.3d_wait2d` | `on` | with `render.3d_share`, the 2D thread waits for each line's Gengis bin before compositing it, not the emulator's thread; the emulator waits for the 3D frame only at VBlank (before the geometry engine's next frame). Same pictures |
+-| `render.cap_unit_a` | `off` | with the 2D thread: unit A is drawn on the emulator's thread for a display capture only on the lines whose capture reads unit A's picture (source A = the graphics screen, DISPCAPCNT bit 24 clear, modes 0, 2, 3, within the capture's height). A capture of the 3D layer alone or of source B (VRAM or the main memory display FIFO) is done on the emulator's thread with unit A left on the 2D thread. `off`: unit A on the emulator's thread whenever capture is on (the old rule). Same pictures |
++| `render.cap_unit_a` | `off` | with the 2D thread: unit A is drawn on the emulator's thread for a display capture only on the lines whose capture reads unit A's picture (source A = the graphics screen, DISPCAPCNT bit 24 clear, modes 0, 2, 3, within the capture's height). A capture of the 3D layer alone or of source B (VRAM or the main memory display FIFO) is done on the emulator's thread with unit A left on the 2D thread. `off`: unit A on the emulator's thread whenever capture is on (the old rule). Same pictures. Which lines it means with `render.cap_native` too (the native line instead of the whole hi-res one) |
++| `render.cap_native` | `on` | with the 2D thread (`render.2d_thread`): the unit A lines a display capture reads (the ones drawn on the emulator's thread: `render.cap_unit_a`) at the DS's resolution alone, by a second renderer of unit A that reads the GPU's memory as it is at the line (`Rend2D_A0`: the capture takes the first 256 pixels of the line, quarter 0), and the sprite lines those lines composite likewise. Unit A's lines for the screen stay the 2D thread's in such a frame as in any other: the emulator's thread no longer drains it for the capture nor writes unit A's copies in place; a frame that isn't drawn (`kms.ff_draw`, `kms.autoskip`) makes the captured lines alone, its memory changes reaching the 2D thread in a job at VBlank; a frame that captures has its 3D started at line 215, as a drawn frame has, since its first lines need it at line 0; and the frontend neither draws a frame for a capture nor waits for the drawn one before it (`Emu::capture_pending()` stays false). Before: the whole hi-res line composited on the emulator's thread (16 quarter composites and 4 KB written a line at 4x) after the 2D thread had been drained and unit A's line cache invalidated — in Zelda: Phantom Hourglass and Metroid Prime Hunters, which capture every frame, 52-67% of that thread, 39 and 46 emulated frames a second at normal speed (the games at two thirds and three quarters of their speed) and none of fast-forward's gain. Same emulation: with it off and on, under qemu-user the main RAM, the VRAM and the sound of a run are the same byte for byte in both games and in Pokémon White, the pictures shown the same file for file, a frame not drawn against every frame drawn the same; on the handheld `render.cap_verify`: 0 lines differ. The `[2d]` line at exit counts these lines |
++| `render.cap_verify` | `off` | a check, with `render.2d_thread`: every unit A line a display capture reads is drawn the old way too (the hi-res line on the emulator's thread, the 2D thread drained, as with `render.cap_native=off`) and the second renderer's native line against quarter 0 of it, counted as `cap-native` in `[2d-verify]` lines (a line every 65,536 checked, whatever `render.2d_verify` says). Slow |
+ | `render.2d_hires_shown` | `on` | at 2x: unit A's line is composited for the 3D layer's quarters 1-3 only while its display mode is 1 (unit A's picture shown); in modes 0, 2 and 3 its picture isn't shown and display capture reads quarter 0 alone (Golden Sun: Dark Dawn's title flyover: unit A captured every line on the emulator's thread, the captured VRAM shown). `off`: all four always. Same pictures |
+ | `render.vramtrack_skip` | `on` | VRAM tracking's per-line walk (the Banana 2D engine asks it every line) returns at once when no VRAM mapping changed and its banks have no dirty bit, as the full walk would (patches/melonds/0010). Exact. Bit 4 of `MELONDS_MEMFAST` |
+ | `render.renderer` | `gengis` | the 3D renderer: `gengis` (Gengis Engine, SuperDrastic's rasterizer, on several threads; aarch64 builds) or `soft` (melonDS's software renderer) |
+@@ -200,6 +202,8 @@ key can also come from the environment as `BANANADS_<KEY>` (dots become undersco
+ | `headless.direct` | `off` | `on`: every frame drawn straight into a ring of the frontend's buffers (`Emu::draw_into`), as `frontend=kms` draws into the scanout buffers; the pictures must be the same as without (the Banana 2D engine only) |
+ | `headless.ram_hash` | none | a file with a line per frame: the frame's number and a hash of main RAM after it (after the undo with `runahead`): two runs' timelines compare with `diff` |
+ | `headless.reload_at` | none | after this frame, save the state to slot 3 and load it straight back (a test of the savestate path) |
++| `headless.vram_hash` | none | a file with a line per frame: the frame's number and a hash of the video memory after it (the VRAM banks, the palette, OAM): what a display capture wrote is in it; two runs compare with `cmp` (a game from boot needs `rtc.fixed`, or the boot time is in RAM) |
++| `headless.undraw_every` | `0` | (tests) `N`: every frame but each Nth runs with its lines not drawn (`Emu::set_draw_frame(false)`), as `kms.ff_draw` leaves fast-forward's frames; the hashes of `headless.ram_hash` and `headless.vram_hash` must then be those of a run with every frame drawn |
+ | `headless.audio_dump` | none | write the raw audio the SPU hands the frontend (`SPU::ReadOutput`: stereo s16 at the output rate, 48000 Hz) to this file, so two builds' audio compares byte for byte with `cmp` |
+ | `headless.measure_from` | `0` | also report the fps from this frame on (a game's scene, after loading) |
+ | `headless.window` | `0` | from `headless.measure_from` on, log the fps of every this many frames, then the slowest window and the slowest frame: how steady the speed is, not only its average |
+diff --git a/bananads/gpu2d/GPU2D_Banana.cpp b/bananads/gpu2d/GPU2D_Banana.cpp
+index 1b1b47b..d4a172c 100644
+--- a/bananads/gpu2d/GPU2D_Banana.cpp
++++ b/bananads/gpu2d/GPU2D_Banana.cpp
+@@ -131,10 +131,10 @@ bool Banana2DFast = true;
+ bool Banana2DVerify = false;
+ 
+ // render.2d_verify's counters: per check, lines checked and lines that differed; a log line every 2^16 checks
+-static std::atomic<u64> VerifyN[6], VerifyBad[6];
++static std::atomic<u64> VerifyN[7], VerifyBad[7];
+ void Banana2DVerifyCount(int what, bool same)
+ {
+-    static const char* const names[6] = { "raw3d-win", "emit-a", "emit-b", "b-cache", "rgb565", "a-cache" };
++    static const char* const names[7] = { "raw3d-win", "emit-a", "emit-b", "b-cache", "rgb565", "a-cache", "cap-native" };
+     u64 n = ++VerifyN[what];
+     if (!same) VerifyBad[what]++;
+     if (!same && VerifyBad[what] <= 4)
+@@ -146,8 +146,24 @@ void Banana2DVerifyCount(int what, bool same)
+ bool Banana3DShare = true;
+ bool Banana3DWait2D = true;
+ bool BananaCapNeedA = false;
++bool BananaCapNative = true;
+ bool BananaHiresShown = true;
+ 
++void BananaRenderer2D::TakeOAM()
++{
++    memcpy(OAMCopy, &GPU.OAM[GPU2D.Num ? 0x400 : 0], sizeof(OAMCopy));
++}
++
++void BananaRenderer2D::UseGPUMemory()
++{
++    PointAtGPU();
++    CopyTo = nullptr;
++    CopyCtx = nullptr;
++    CopyMem.reset();
++    CacheEpoch++;
++    Reset();
++}
++
+ // 15-bit palette colour to the 18-bit internal format; bit 15 is the low green bit
+ // (melonDS: applies to BG/OBJ palette colours, not to direct colour)
+ static inline u32 Conv15(u32 c)
+diff --git a/bananads/gpu2d/GPU2D_Banana.h b/bananads/gpu2d/GPU2D_Banana.h
+index d8a5965..5245477 100644
+--- a/bananads/gpu2d/GPU2D_Banana.h
++++ b/bananads/gpu2d/GPU2D_Banana.h
+@@ -49,6 +49,7 @@ bool BananaGrid4On();
+ extern bool Banana3DShare;
+ extern bool BananaHiresShown;  // render.2d_hires_shown: unit A's 2x quarters 1-3 composited only when its display mode shows them (BananaRenderer2D)
+ extern bool BananaCapNeedA;  // render.cap_unit_a: unit A drawn on the emulator's thread only while display capture reads its 2D output (BananaRenderer)
++extern bool BananaCapNative;  // render.cap_native: display capture's unit A lines drawn natively on the emulator's thread, by a second renderer of unit A (BananaRenderer)
+ extern bool Banana3DWait2D;  // render.3d_wait2d: the 2D thread, not the emulator's, waits for the 3D rows (BananaRenderer)  // render.3d_share: 2D jobs point at Gengis's rows of the 3D frame (BananaRenderer)
+ 
+ // The 2D unit's registers one scanline reads, as GPU2D holds them when the line is drawn (same names as GPU2D's).
+@@ -126,6 +127,12 @@ public:
+     void DrawScanlineFrom(u32 line, const Banana2DRegs& regs, const u32* line3d, const u32* const* q3d = nullptr,
+                           u32* dstOverride = nullptr);
+     void ScanlineState(const Banana2DRegs& regs);  // render.2d_skip: DrawScanlineFrom's state, without drawing
++    // render.cap_native: a second renderer of unit A on the emulator's thread, for display capture. It reads GPU's
++    // memory (no copies, so nothing is handed over) and draws the native line only (DrawScanlineFrom with no
++    // quarters, into a buffer of the caller's). Its caches are its own: OAM is taken from GPU's when the registers
++    // say it changed, and all of them are dropped when GPU's memory is made anew (a reset, a savestate)
++    void TakeOAM();        // GPU's OAM of this unit into OAMCopy
++    void UseGPUMemory();   // the drawing reads GPU's memory again (PointAtGPU); every cache dropped (Reset)
+     // render.2d_skip_a: one 3D line's split products (PrepareSplit's), kept so the line can be redrawn from the
+     // cache when only its 3D rows changed (BananaRenderer::DrawACached): nothing here reads the 3D layer, and the
+     // effect constants are the key's registers. ~5.4 KB a line, ~1.0 MB for the 192 lines
+diff --git a/bananads/gpu2d/GPU_Banana.cpp b/bananads/gpu2d/GPU_Banana.cpp
+index 6ff8552..508569c 100644
+--- a/bananads/gpu2d/GPU_Banana.cpp
++++ b/bananads/gpu2d/GPU_Banana.cpp
+@@ -41,6 +41,10 @@ BananaRenderer::BananaRenderer(melonDS::NDS& nds)
+ {
+     Rend2D_A = std::make_unique<BananaRenderer2D>(GPU.GPU2D_A, *this);
+     Rend2D_B = std::make_unique<BananaRenderer2D>(GPU.GPU2D_B, *this);
++    // (render.cap_native) the second renderer of unit A, for display capture: GPU's memory, native lines (HiN 1:
++    // nothing composited per quarter)
++    Rend2D_A0 = std::make_unique<BananaRenderer2D>(GPU.GPU2D_A, *this);
++    Rend2D_A0->HiN = 1;
+ }
+ 
+ BananaRenderer::~BananaRenderer()
+@@ -1308,7 +1312,11 @@ void BananaRenderer::DrawScanline(u32 line)
+     // palettes and OAM keep what they had and GPU's dirty sets keep what changed; the next drawn frame's first
+     // line derives them all at once. Nothing is pending here: every scanline that prepared a merged job is
+     // followed by its sprite line in the same HBlank
+-    if (!DrawFrame)
++    // (render.cap_native: a line a display capture covers is made all the same in a frame that isn't drawn, for the
++    // capture alone: the capture writes VRAM at the line's time)
++    const bool native = CapNative && !CapVerify;
++    const bool capLine = native && Thread2D && GPU.CaptureEnable && GPU.VCount < CaptureHeight();
++    if (!DrawFrame && !capLine)
+         return;
+     if (!Thread2D)
+     {
+@@ -1322,10 +1330,36 @@ void BananaRenderer::DrawScanline(u32 line)
+     // capture reads them)
+     SetAInPlace(CaptureNeedsA(GPU.VCount));
+ 
++    if (!DrawFrame)
++    {
++        // (render.cap_native) a frame that isn't drawn, a capture on: only what the capture reads. Unit A's registers
++        // are prepared as for a job (the line's side effects, GPU's flats made coherent, the changes of its memory
++        // written to the log: a job at VBlank applies them); unit B's stay for the next drawn frame
++        StatCapOnly++;
++        if (AInPlace)
++        {
++            // the 3D layer's native line when this line composites it, or the capture reads the 3D layer alone:
++            // GetLine starts the frame's 3D (Gengis) and waits for its rows, so not when nothing reads them
++            const bool need3d = ((GPU.GPU2D_A.DispCnt & (1u<<3)) && (!Banana2DFast || (GPU.GPU2D_A.LayerEnable & 1))) ||
++                                (GPU.CaptureCnt & (1u<<24));
++            u32* l3d = need3d ? Rend3D->GetLine(GPU.VCount) : nullptr;
++            CaptureLineA(GPU.VCount, nullptr, l3d, l3d);
++        }
++        else
++        {
++            // a capture of the 3D layer and/or source B: unit A isn't read
++            Output3D = Rend3D->GetLine(GPU.VCount);
++            DoCapture(GPU.VCount);
++        }
++        CapLogged = true;
++        return;
++    }
++
+     Job& job = NewJob();
+     u32* line3d;
+     PrepareScanlineJob(job, line, line3d);
+-    job.OnlyB = AInPlace;
++    // (render.cap_native: unit A's line for the screen is the 2D thread's in a captured frame too)
++    job.OnlyB = AInPlace && !native;
+     // render.2d_merge: GPU::StartHBlank prepares the next sprite line right after this one (line < 191): that goes
+     // into this job, which is handed over then. Not while display capture is on (capture's lines go as before)
+     if (Merging && line < 191 && !AInPlace && !GPU.CaptureEnable)
+@@ -1341,7 +1375,19 @@ void BananaRenderer::DrawScanline(u32 line)
+         StatInPlace++;
+         if (job.Line < 192)
+         {
++            if (native)
++            {
++                // (render.cap_native: the native line for the capture; the hi-res line is drawn by the 2D thread)
++                CaptureLineA(job.Line, &job.Regs[0], job.Q3D[0], line3d);
++                return;
++            }
+             static_cast<BananaRenderer2D&>(*Rend2D_A).DrawScanlineFrom(job.Line, job.Regs[0], job.Q3D[0], Quarter ? job.Q3D : nullptr);
++            if (CapVerify)
++            {
++                // (render.cap_verify: the same line by the second renderer, against quarter 0 of this one)
++                Rend2D_A0->DrawScanlineFrom(job.Line, job.Regs[0], job.Q3D[0], nullptr, CapLine);
++                Banana2DVerifyCount(6, memcmp(CapLine, Output2D[0], sizeof(CapLine)) == 0);
++            }
+             if (job.ScreensEnabled)
+                 EmitA(job.DstA, job.Regs[0].DispCnt, job.BrightnessA, job.HasDisplay ? job.Display : nullptr, job.Px16);
+             else
+@@ -1387,6 +1433,13 @@ void BananaRenderer::SetAInPlace(bool on)
+ {
+     if (on == AInPlace)
+         return;
++    if (CapNative && !CapVerify)
++    {
++        // (render.cap_native: the capture's line is the second renderer's, from GPU's memory; unit A's copies stay
++        // the 2D thread's alone, nothing is written to them here, and the line cache keeps its generation)
++        AInPlace = on;
++        return;
++    }
+     auto& a = static_cast<BananaRenderer2D&>(*Rend2D_A);
+     if (on)
+     {
+@@ -1404,6 +1457,215 @@ void BananaRenderer::SetAInPlace(bool on)
+     AInPlace = on;
+ }
+ 
++// (render.cap_native) is the sprite line of DS line `line` one a capture reads? Line 0's is prepared at VCount 262,
++// when CaptureEnable is already clear and the next frame's capture only armed (DISPCAPCNT's bit 31)
++bool BananaRenderer::SpriteLineCaptured(u32 line) const
++{
++    if (!GPU.CaptureEnable && !(line == 0 && (GPU.CaptureCnt & (1u << 31u))))
++        return false;
++    u32 cnt = GPU.CaptureCnt;
++    if (BananaCapNeedA && (((cnt >> 29) & 0x3) == 1 || (cnt & (1<<24))))
++        return false;
++    return line < CaptureHeight();
++}
++
++// (render.cap_native) unit A's native line, the one the capture reads, on the emulator's thread: the second renderer
++// draws it (`draw3d`: the 3D layer's native line, when the line composites it) from GPU's memory as it is now, with
++// the registers the first one prepared (their side effects are done, GPU's flats are coherent; what changed in unit
++// A's copies was written to the log for the 2D thread). `regs` null: a frame that isn't drawn, where nobody prepared
++// them. Then the capture: as SoftRenderer::DoCapture does it, with this line where that reads Output2D[0] and
++// `out3d` where it reads Output3D
++void BananaRenderer::CaptureLineA(u32 line, const Banana2DRegs* regs, const u32* draw3d, u32* out3d)
++{
++    BananaRenderer2D& a0 = *Rend2D_A0;
++    Banana2DRegs prepared;
++    if (!regs)
++    {
++        static_cast<BananaRenderer2D&>(*Rend2D_A).PrepareScanline(prepared);
++        regs = &prepared;
++    }
++    if (A0Stale)
++    {
++        // (a new renderer, or GPU's memory made anew: a reset, a savestate. Everything it converted is dropped)
++        Banana2DRegs all = *regs;
++        all.PalBG = all.PalOBJ = all.PalBGStale = true;
++        all.BGExtChanged = all.OBJExtChanged = true;
++        a0.DrawScanlineFrom(line, all, draw3d, nullptr, CapLine);
++        A0Stale = false;
++    }
++    else
++        a0.DrawScanlineFrom(line, *regs, draw3d, nullptr, CapLine);
++    StatCapNative++;
++    Output3D = out3d;
++    CaptureFrom(line, CapLine);
++}
++
++// (render.cap_native) the sprite line of unit A that the capture's lines composite, by the second renderer, with the
++// registers the first one prepared
++void BananaRenderer::CaptureSpritesA(u32 line, const Banana2DRegs& sregs)
++{
++    Banana2DRegs r = sregs;
++    if (A0SpritesStale || r.OAMRebuild)
++    {
++        Rend2D_A0->TakeOAM();
++        r.OAMRebuild = true;
++        A0SpritesStale = false;
++    }
++    Rend2D_A0->DrawSpritesFrom(line, r);
++}
++
++// SoftRenderer::DoCapture with the line of unit A given (GPU_Soft.cpp: it reads Output2D[0], which here is the 2D
++// thread's to write): the same bytes into VRAM
++void BananaRenderer::CaptureFrom(u32 line, const u32* srcA)
++{
++    u32 captureCnt = GPU.CaptureCnt;
++
++    u32 width, height;
++    u32 sz = (captureCnt >> 20) & 0x3;
++    if (sz == 0)
++    {
++        width = 128;
++        height = 128;
++    }
++    else
++    {
++        width = 256;
++        height = 64 * sz;
++    }
++
++    if (line >= height)
++        return;
++
++    u32 dstvram = (captureCnt >> 16) & 0x3;
++    if (!(GPU.VRAMMap_LCDC & (1<<dstvram)))
++        return;
++
++    u16* dst = (u16*)GPU.VRAM[dstvram];
++    u32 dstaddr = (((captureCnt >> 18) & 0x3) << 14) + (line * width);
++    dst += (dstaddr & 0xFFFF);
++
++    if (captureCnt & (1<<24))
++        srcA = Output3D;
++
++    u16* srcB = nullptr;
++    if (captureCnt & (1<<25))
++        srcB = GPU.DispFIFOBuffer;
++    else
++    {
++        u32 dispcnt = GPU.GPU2D_A.DispCnt;
++        u32 srcvram = (dispcnt >> 18) & 0x3;
++        if (GPU.VRAMMap_LCDC & (1<<srcvram))
++        {
++            srcB = (u16*)GPU.VRAM[srcvram];
++
++            u32 offset = line * 256;
++            if (((dispcnt >> 16) & 0x3) != 2)
++                offset += (((captureCnt >> 26) & 0x3) << 14);
++
++            srcB += (offset & 0xFFFF);
++        }
++    }
++
++    static_assert(VRAMDirtyGranularity == 512);
++    GPU.VRAMDirty[dstvram][(dstaddr * 2) / VRAMDirtyGranularity] = true;
++
++    switch ((captureCnt >> 29) & 0x3)
++    {
++    case 0: // source A
++        {
++            for (u32 i = 0; i < width; i++)
++            {
++                u32 val = srcA[i];
++
++                u32 r = (val >> 1) & 0x1F;
++                u32 g = (val >> 9) & 0x1F;
++                u32 b = (val >> 17) & 0x1F;
++                u32 a = ((val >> 24) != 0) ? 0x8000 : 0;
++
++                dst[i] = r | (g << 5) | (b << 10) | a;
++            }
++        }
++        break;
++
++    case 1: // source B
++        {
++            if (srcB)
++            {
++                for (u32 i = 0; i < width; i++)
++                    dst[i] = srcB[i];
++            }
++            else
++            {
++                for (u32 i = 0; i < width; i++)
++                    dst[i] = 0;
++            }
++        }
++        break;
++
++    case 2: // sources A+B
++    case 3:
++        {
++            u32 eva = captureCnt & 0x1F;
++            u32 evb = (captureCnt >> 8) & 0x1F;
++
++            // checkme
++            if (eva > 16) eva = 16;
++            if (evb > 16) evb = 16;
++
++            if (srcB)
++            {
++                for (u32 i = 0; i < width; i++)
++                {
++                    u32 val = srcA[i];
++
++                    u32 rA = (val >> 1) & 0x1F;
++                    u32 gA = (val >> 9) & 0x1F;
++                    u32 bA = (val >> 17) & 0x1F;
++                    u32 aA = ((val >> 24) != 0) ? 1 : 0;
++
++                    val = srcB[i];
++
++                    u32 rB = val & 0x1F;
++                    u32 gB = (val >> 5) & 0x1F;
++                    u32 bB = (val >> 10) & 0x1F;
++                    u32 aB = val >> 15;
++
++                    u32 rD = ((rA * aA * eva) + (rB * aB * evb) + 8) >> 4;
++                    u32 gD = ((gA * aA * eva) + (gB * aB * evb) + 8) >> 4;
++                    u32 bD = ((bA * aA * eva) + (bB * aB * evb) + 8) >> 4;
++                    u32 aD = (eva>0 ? aA : 0) | (evb>0 ? aB : 0);
++
++                    if (rD > 0x1F) rD = 0x1F;
++                    if (gD > 0x1F) gD = 0x1F;
++                    if (bD > 0x1F) bD = 0x1F;
++
++                    dst[i] = rD | (gD << 5) | (bD << 10) | (aD << 15);
++                }
++            }
++            else
++            {
++                for (u32 i = 0; i < width; i++)
++                {
++                    u32 val = srcA[i];
++
++                    u32 rA = (val >> 1) & 0x1F;
++                    u32 gA = (val >> 9) & 0x1F;
++                    u32 bA = (val >> 17) & 0x1F;
++                    u32 aA = ((val >> 24) != 0) ? 1 : 0;
++
++                    u32 rD = ((rA * aA * eva) + 8) >> 4;
++                    u32 gD = ((gA * aA * eva) + 8) >> 4;
++                    u32 bD = ((bA * aA * eva) + 8) >> 4;
++                    u32 aD = (eva>0 ? aA : 0);
++
++                    dst[i] = rD | (gD << 5) | (bD << 10) | (aD << 15);
++                }
++            }
++        }
++        break;
++    }
++}
++
+ void BananaRenderer::PrepareScanlineJob(Job& job, u32 line, u32*& line3d)
+ {
+     job.Kind = ScanBit;
+@@ -1532,7 +1794,11 @@ void BananaRenderer::DrawSprites(u32 line)
+ {
+     // kms.ff_draw: a frame that isn't drawn, but the sprite line of the next frame's line 0 is still prepared:
+     // it is drawn from the memory as it is at this frame's end, whichever frame is the next one drawn
+-    if (!DrawFrame && line != 0)
++    // (render.cap_native: the sprite lines that the lines a capture reads composite are made in any frame, by the
++    // second renderer, for the capture)
++    const bool native = CapNative && !CapVerify;
++    const bool capA = Thread2D && (native || CapVerify) && SpriteLineCaptured(line);
++    if (!DrawFrame && line != 0 && !capA)
+         return;
+     if (!Thread2D)
+     {
+@@ -1556,10 +1822,16 @@ void BananaRenderer::DrawSprites(u32 line)
+     Job& job = NewJob();
+     job.Kind = 0;
+     PrepareSpritesJob(job, line);
+-    job.OnlyB = AInPlace;
+-    Submit(1);
++    // (render.cap_native: unit A's sprite line for the screen is the 2D thread's in a captured frame too)
++    job.OnlyB = AInPlace && !native;
++    if (DrawFrame || line == 0)
++        Submit(1);
++    else
++        CapLogged = true;   // (a frame that isn't drawn: its registers were prepared, the log holds their changes)
+ 
+-    if (AInPlace)
++    if (capA)
++        CaptureSpritesA(job.SpriteLine, job.SRegs[0]);
++    if (AInPlace && !native)
+         static_cast<BananaRenderer2D&>(*Rend2D_A).DrawSpritesFrom(job.SpriteLine, job.SRegs[0]);
+ }
+ 
+@@ -1571,6 +1843,13 @@ void BananaRenderer::Execute(Job& job)
+ 
+     bool doA = !job.OnlyB;
+ 
++    if (!job.Kind)
++    {
++        // (render.cap_native: a frame that wasn't drawn handed over nothing but the log's records of its captured
++        // lines: this job is for them alone)
++        ApplyLog(job.LogEnd);
++        return;
++    }
+     if (job.Kind & ScanBit)
+     {
+         ApplyLog(job.LogEndScan);
+@@ -1988,6 +2267,8 @@ void BananaRenderer::SetThreaded2D(bool on)
+     KickPending = false;
+     Quit = false;
+     AInPlace = false;
++    CapLogged = false;
++    A0Stale = A0SpritesStale = true;   // (render.cap_native: the second renderer starts with nothing converted)
+     static_cast<BananaRenderer2D&>(*Rend2D_A).UseCopies(CopyHook, this);
+     static_cast<BananaRenderer2D&>(*Rend2D_B).UseCopies(CopyHook, this);
+     Thread2D = true;
+@@ -2009,10 +2290,13 @@ void BananaRenderer::StopWorker()
+     static_cast<BananaRenderer2D&>(*Rend2D_A).UseCopies(nullptr, nullptr);
+     static_cast<BananaRenderer2D&>(*Rend2D_B).UseCopies(nullptr, nullptr);
+     AInPlace = false;
++    CapLogged = false;
+     Platform::Log(Platform::LogLevel::Info,
+-                  "[2d] 2D thread: %llu jobs, %llu lines with unit A drawn in place (display capture), %.1f MB through the copy "
++                  "[2d] 2D thread: %llu jobs, %llu lines with unit A drawn on the emulator's thread (display capture), "
++                  "%llu of them natively (render.cap_native), %llu native in frames that were not drawn, %.1f MB through the copy "
+                   "log, %llu waits for the thread (capture, full ring or log), %llu of unit B's lines from its cache (render.2d_skip)\n",
+-                  (unsigned long long)StatJobs, (unsigned long long)StatInPlace, StatLogBytes / 1048576.0,
++                  (unsigned long long)StatJobs, (unsigned long long)StatInPlace, (unsigned long long)StatCapNative,
++                  (unsigned long long)StatCapOnly, StatLogBytes / 1048576.0,
+                   (unsigned long long)StatWaits, (unsigned long long)StatSkipped);
+     if (Skipping)
+         Platform::Log(Platform::LogLevel::Info, "[2d] unit B lines drawn: new/epoch %llu, memory %llu, sprite line %llu, "
+@@ -2267,6 +2551,17 @@ void BananaRenderer::VBlank()
+ {
+     // the frame's last lines: drawn while the emulator runs VBlank
+     FlushPending();
++    if (CapLogged)
++    {
++        // (render.cap_native: a frame that wasn't drawn wrote the changes of the captured lines' memory to the
++        // log; without a job they would stay there until the next drawn frame's first line, and a log nothing
++        // applies fills (LogReserve would wait for a job that never comes). One job for them)
++        Job& job = NewJob();
++        job.Kind = 0;
++        job.LogEndScan = job.LogEnd = LogWrite;
++        Submit(1);
++        CapLogged = false;
++    }
+     if (Thread2D && LocalHead != Kicked)
+         Kick();
+ }
+@@ -2316,6 +2611,7 @@ void BananaRenderer::Reset()
+     // GPU::Reset clears the VRAM flats next, without dirty bits
+     static_cast<BananaRenderer2D&>(*Rend2D_A).Resync();
+     static_cast<BananaRenderer2D&>(*Rend2D_B).Resync();
++    if (Rend2D_A0) Rend2D_A0->UseGPUMemory();   // (render.cap_native: the second renderer reads GPU's memory: all of it is new)
+ }
+ 
+ void BananaRenderer::Resync2D()
+@@ -2323,6 +2619,7 @@ void BananaRenderer::Resync2D()
+     Drain2D();
+     static_cast<BananaRenderer2D&>(*Rend2D_A).Resync();
+     static_cast<BananaRenderer2D&>(*Rend2D_B).Resync();
++    A0Stale = A0SpritesStale = true;
+ }
+ 
+ void BananaRenderer::PostSavestate()
+diff --git a/bananads/gpu2d/GPU_Banana.h b/bananads/gpu2d/GPU_Banana.h
+index 66028ca..ab9fca8 100644
+--- a/bananads/gpu2d/GPU_Banana.h
++++ b/bananads/gpu2d/GPU_Banana.h
+@@ -72,6 +72,20 @@ public:
+     // fast-forward's frames in between; the 2D thread has nothing to do, GPU's dirty sets keep what changed and
+     // the next drawn frame's first line brings the engines' copies up to date). Between frames
+     void SetDrawFrame(bool on) { DrawFrame = on; }
++    // render.cap_native (default on; with the 2D thread): a display capture reads unit A's line at the line's time,
++    // and that line is drawn on the emulator's thread. Natively: by a second renderer of unit A that reads GPU's
++    // memory as it is then (Rend2D_A0), the native line alone, into CapLine. Nothing is handed over for it, and the
++    // 2D thread goes on drawing unit A's lines for the screen as it does in any frame; a frame that is not drawn
++    // (SetDrawFrame(false)) makes the captured lines alone, and a job at VBlank hands the log over. Before (and with
++    // `off`): the whole hi-res line on the emulator's thread, composited once per quarter and written to the
++    // framebuffer, after the 2D thread was drained and with unit A's copies written directly — at 4x, in games that
++    // capture every frame, half to two thirds of that thread. Between frames
++    void SetCapNative(bool on) { CapNative = on; }
++    // render.cap_verify (tests): the old way, and unit A's native line (the second renderer's) against quarter 0 of
++    // the line the first renderer drew, counted with render.2d_verify's ("cap-native")
++    void SetCapVerify(bool on) { CapVerify = on; }
++    bool CapNativeOn() const { return CapNative && Thread2D; }
++    u64 StatCapNativeLines() const { return StatCapNative; }
+     // kms.grid_cpu (GPU2D_Banana.h BananaSetGrid4): changed with the 2D thread drained, between frames
+     // (render.2d_out_skip: every slot's rows were written with the old grid: all drawn again)
+     void SetGrid4(const unsigned char (*lut)[256]) { Drain2D(); BananaSetGrid4(lut); Recalc16(); OutputTouchedAll(); }
+@@ -309,6 +323,17 @@ private:
+     u32 CaptureHeight() const;
+     static void DirectCopy(void*, void* dst, const void* src, u32 len) { memcpy(dst, src, len); }
+     bool AInPlace = false;      // unit A drawn on the emulator's thread, its copies written directly
++    // render.cap_native: the capture's unit A lines natively (above, SetCapNative)
++    bool CapNative = true, CapVerify = false;
++    bool A0Stale = true, A0SpritesStale = true;   // the second renderer's caches to be made anew (its first line, sprite line)
++    bool CapLogged = false;                       // a frame that wasn't drawn wrote records to the log: a job at VBlank applies them
++    std::unique_ptr<BananaRenderer2D> Rend2D_A0;  // the second renderer of unit A (GPU's memory, native lines)
++    alignas(16) u32 CapLine[256];                 // where it draws the line the capture reads
++    u64 StatCapNative = 0, StatCapOnly = 0;        // native capture lines; of them in frames that weren't drawn
++    bool SpriteLineCaptured(u32 line) const;
++    void CaptureLineA(u32 line, const Banana2DRegs* regs, const u32* draw3d, u32* out3d);
++    void CaptureSpritesA(u32 line, const Banana2DRegs& regs);
++    void CaptureFrom(u32 line, const u32* srcA);
+     void PrepareScanlineJob(Job& job, u32 line, u32*& line3d);
+     void PrepareSpritesJob(Job& job, u32 line);
+ 
+diff --git a/bananads/src/emu.cpp b/bananads/src/emu.cpp
+index 2121057..0b55c2b 100644
+--- a/bananads/src/emu.cpp
++++ b/bananads/src/emu.cpp
+@@ -1189,6 +1189,13 @@ bool Emu::load_rom(const std::string& path) {
+     // render.cap_unit_a: unit A goes onto the emulator's thread for display capture only when the capture reads unit A's
+     // 2D line (source A = the graphics screen); a capture of the 3D layer or of VRAM/main memory alone leaves it on the 2D thread (off by default: no game measured that captures that way)
+     melonDS::BananaCapNeedA = cfg_.flag("render.cap_unit_a", false);
++    // render.cap_native (on): with the 2D thread, display capture's unit A lines are drawn natively on the emulator's
++    // thread, by a second renderer of unit A that reads GPU's memory; unit A's lines for the screen stay the 2D
++    // thread's, and a frame that isn't drawn (kms.ff_draw) makes the captured lines alone. Before, the whole hi-res
++    // line was drawn on the emulator's thread after the 2D thread was drained: at 4x in Zelda: Phantom Hourglass and
++    // Metroid Prime Hunters, which capture every frame, 52-67% of that thread, 39-46 emulated frames a second at
++    // normal speed and none of fast-forward's gain
++    melonDS::BananaCapNative = cfg_.flag("render.cap_native", true);
+     // render.2d_hires_shown: at 2x, unit A's quarters 1-3 composited only on lines whose display mode shows unit A (on)
+     melonDS::BananaHiresShown = cfg_.flag("render.2d_hires_shown", true);
+ #else
+@@ -1294,6 +1301,10 @@ bool Emu::load_rom(const std::string& path) {
+     // render.2d_test_delay (tests only, default 0): the 2D thread sleeps this many microseconds after each job, so that
+     // it falls behind and the job ring and the copy log fill: the checks then reach their full paths
+     if (banana2d) banana_->SetTestDelay((u32)cfg_.num("render.2d_test_delay", 0));
++    // render.cap_verify (tests, default off): display capture's lines the way they were drawn before render.cap_native,
++    // and the native line against quarter 0 of them, counted with render.2d_verify's ("cap-native")
++    if (banana2d) banana_->SetCapNative(melonDS::BananaCapNative);
++    if (banana2d) banana_->SetCapVerify(cfg_.flag("render.cap_verify", false));
+     if (banana2d && cfg_.flag("render.2d_thread", scale_ >= 2)) banana_->SetThreaded2D(true);
+     // render.2d_kick: how many jobs (a frame has 383: 192 lines, 191 sprite lines) go to the 2D thread before it is
+     // woken; a wake of the sleeping thread is a futex call on the emulator's thread (16 was the old fixed batch)
+@@ -1508,6 +1519,17 @@ void Emu::release_touch() { nds_->ReleaseScreen(); }
+ const uint8_t* Emu::main_ram() const { return nds_->MainRAM; }
+ const uint8_t* Emu::dtcm() const { return nds_->ARM9.DTCM; }
+ uint32_t Emu::main_ram_size() const { return nds_->MainRAMMask + 1; }
++size_t Emu::video_memory(const uint8_t** ptrs, size_t* sizes, size_t max) const {
++    size_t k = 0;
++    for (int b = 0; b < 9 && k < max; b++) {
++        ptrs[k] = nds_->GPU.VRAM[b];
++        sizes[k] = nds_->GPU.VRAMMask[b] + 1;
++        k++;
++    }
++    if (k < max) { ptrs[k] = nds_->GPU.Palette; sizes[k] = sizeof(nds_->GPU.Palette); k++; }
++    if (k < max) { ptrs[k] = nds_->GPU.OAM; sizes[k] = sizeof(nds_->GPU.OAM); k++; }
++    return k;
++}
+ void Emu::cpu_regs(int cpu, uint32_t r[17]) const {
+     const ARM& a = cpu == 0 ? (const ARM&)nds_->ARM9 : (const ARM&)nds_->ARM7;
+     memcpy(r, a.R, 16 * 4);
+@@ -1604,6 +1626,14 @@ bool Emu::capture_pending() const {
+     return nds_ && (nds_->GPU.CaptureEnable || (nds_->GPU.CaptureCnt & (1u << 31u)));
+ }
+ 
++bool Emu::cap_native() const {
++#ifdef BANANADS_2D
++    return banana_ && banana_->CapNativeOn();
++#else
++    return false;
++#endif
++}
++
+ bool Emu::frame_fence(uint32_t& fence) const {
+ #ifdef BANANADS_2D
+     return banana_ && banana_->FrameFence(fence);
+diff --git a/bananads/src/emu.h b/bananads/src/emu.h
+index 30f9274..e09c477 100644
+--- a/bananads/src/emu.h
++++ b/bananads/src/emu.h
+@@ -95,8 +95,11 @@ public:
+     bool render_idle() const;
+     void wait_render();
+     // a display capture is running or armed: the game reads the frame's lines back into its VRAM, so every frame
+-    // has to be drawn
++    // has to be drawn — unless cap_native(): then the captured lines are made on the emulator's thread whatever the
++    // frontend draws, and a frame the frontend doesn't draw needs neither drawing nor waiting for
+     bool capture_pending() const;
++    // render.cap_native, with the 2D thread: display capture's lines need no drawn frame (above)
++    bool cap_native() const;
+     // kms.grid_cpu: the LCD grid table for the Banana 2D engine's 4x output (null: off); between frames, emulator's thread
+     bool set_grid4(const unsigned char (*lut)[256]);
+     // kms.rgb565: draw_into's buffers take RGB565 pixels (rows of 2 bytes) from the next frame on; true when they will
+@@ -148,6 +151,9 @@ public:
+     const std::string& game() const { return game_; }
+     void set_cheats(std::vector<melonDS::ARCode> codes);  // the Action Replay codes melonDS runs each frame (cheats.h)
+     uint32_t main_ram_size() const;
++    // the DS's video memory as GPU holds it, for a hash (headless.vram_hash): the VRAM banks with their sizes, the
++    // palette, OAM; returns how many pairs were written (at most `max`)
++    size_t video_memory(const uint8_t** ptrs, size_t* sizes, size_t max) const;
+     void cpu_regs(int cpu, uint32_t r[17]) const;  // cpu 0 = ARM9, 1 = ARM7; r[16] = CPSR
+     const melonDS::NDS* nds() const { return nds_.get(); }  // (bananads-difftest's --timing reads its state)
+     const Config& cfg() const { return cfg_; }
+diff --git a/bananads/src/ffdraw.h b/bananads/src/ffdraw.h
+index ceab7ba..41b9bf9 100644
+--- a/bananads/src/ffdraw.h
++++ b/bananads/src/ffdraw.h
+@@ -4,7 +4,9 @@
+ // one a refresh (the default), one every two refreshes, one every N of them, or every frame as before. The frames in
+ // between are emulated with their memory changes kept: the 2D engine's copies and the 3D layer's picture are brought up
+ // to date by the next drawn frame (Emu::set_draw_frame), which draws from memory as it is then. A frame is always drawn
+-// when something reads it back: a display capture, a savestate, the in-game menu.
++// when something reads its picture back: a savestate, the in-game menu. A display capture is one too, unless
++// render.cap_native makes the captured lines on the emulator's thread whatever is drawn (the caller says so by
++// `capture` false): then the frame is drawn like any other.
+ #pragma once
+ #include <cstdlib>
+ #include <string>
+diff --git a/bananads/src/frontend_kms.cpp b/bananads/src/frontend_kms.cpp
+index 0e58d23..b4da6b6 100644
+--- a/bananads/src/frontend_kms.cpp
++++ b/bananads/src/frontend_kms.cpp
+@@ -2070,6 +2070,9 @@ int run_kms(Emu& emu, const Config& cfg) {
+     const long long ff_draw_us = ff_draw_every_us(ff_draw_mode, dp.period_us, ff_draw_n);
+     const bool ff_draw_can = ff_draw_mode != FfDraw::Every && emu.set_draw_frame(true);
+     const bool ff_lazy_3d = ff_draw_can && emu.set_lazy_3d(false);
++    // (render.cap_native: a frame a display capture reads has its captured lines made on the emulator's thread
++    // whatever is drawn here, so it is drawn like any other frame, and one that is not drawn waits for nothing)
++    const bool cap_native = emu.cap_native();
+     if (ff_draw_can) {
+         const std::string ff_draw_rule =
+             ff_draw_mode == FfDraw::Half
+@@ -2596,19 +2599,23 @@ int run_kms(Emu& emu, const Config& cfg) {
+                           : ff_draw_every_us(FfDraw::Refresh, dp.period_us))
+                    : ff_draw_every_us(FfDraw::Refresh, dp.period_us);
+             const bool skipping = ff != 0 || autoskip;   // frames may be left undrawn because the render threads are busy
++            // (render.cap_native: the capture's lines are made on the emulator's thread in any frame; without it a
++            // frame a display capture reads is always drawn, and waited for)
++            const bool capture = emu.capture_pending() && !cap_native;
+             bool draw = !ff_draw_can || ff_draw_frame(ff ? ff_draw_mode : FfDraw::Refresh, skipping, t_start, ff_last_draw,
+-                                                     ff_spacing, ff_force, emu.capture_pending());
++                                                     ff_spacing, ff_force, capture);
+             if (draw && skipping && ff_idle) {
+                 // (kms.ff_render=idle: drawn while the 2D thread has nothing left, else emulated without drawing below;
+                 // a frame that has to be drawn whatever waits for the frames before it, as every frame's end used to)
+-                if (ff_force || emu.capture_pending())
++                if (ff_force || capture)
+                     emu.wait_render();
+                 else
+                     draw = emu.render_idle();
+             }
+             if (!draw) {
+                 // emulated with its 2D lines and its 3D picture left alone, and nothing published: the panels keep
+-                // the last drawn frame until the next one. The sound, the saves, the achievements and the
++                // the last drawn frame until the next one. (render.cap_native: the lines a display capture reads are
++                // made all the same, on the emulator's thread.) The sound, the saves, the achievements and the
+                 // companion see the frame as they always do
+                 emu.set_draw_frame(false);
+                 emu_frames++;
+diff --git a/bananads/src/gengis_renderer.cpp b/bananads/src/gengis_renderer.cpp
+index 822b5d3..534b897 100644
+--- a/bananads/src/gengis_renderer.cpp
++++ b/bananads/src/gengis_renderer.cpp
+@@ -686,7 +686,13 @@ void GengisRenderer3D::WaitAll() {
+ 
+ void GengisRenderer3D::RenderFrame() {
+     if (Stats) StFrames++;
+-    if (LazyStart) {
++    // (render.cap_native) a frame a display capture reads needs this picture at each of its lines' times: it is started
++    // here, at VCount 215 as without the lazy start, so the render threads have the frame's last 47 scanlines before
++    // the first line asks. Asked at line 0, they could not keep up with the emulator's thread through the frame, and
++    // that thread drew bins itself while it waited (2-3 ms a frame in Zelda: Phantom Hourglass's capture scenes).
++    // CaptureCnt's bit 31: the capture the next frame, whose picture this is, runs
++    const bool capture = GPU.CaptureEnable || (GPU.CaptureCnt & (1u << 31u));
++    if (LazyStart && !capture) {
+         // kms.ff_draw (fast-forward): this frame's picture belongs to the next frame's lines. It is drawn when
+         // one of them asks for it (StartPending), from the memory as it is then, and dropped when the next frame
+         // comes and none did. A dropped picture leaves GPU3D's identical-frame short cut comparing with a frame
+diff --git a/bananads/src/video_headless.cpp b/bananads/src/video_headless.cpp
+index 12f59e7..37331dc 100644
+--- a/bananads/src/video_headless.cpp
++++ b/bananads/src/video_headless.cpp
+@@ -2,6 +2,7 @@
+ #include <chrono>
+ #include <cstdio>
+ #include <cstdlib>
++#include <cstring>
+ #include <string>
+ #include <vector>
+ 
+@@ -76,6 +77,10 @@ int run_headless(Emu& emu, const Config& cfg) {
+     // headless.reload_at: after this frame, save the state to slot 3 and load it straight back (tests the savestate
+     // path: the run should go on as if nothing happened)
+     const long reload = cfg.num("headless.reload_at", -1);
++    // headless.undraw_every: (tests) N: every frame but each Nth is run with its lines not drawn (Emu::set_draw_frame
++    // (false)), as kms.ff_draw leaves fast-forward's frames; what a display capture reads is made all the same
++    // (render.cap_native). 0 or 1 (the default): every frame is drawn. The hashes are taken after every frame
++    const long undraw = cfg.num("headless.undraw_every", 0);
+     // headless.audio_dump=<file>: the raw stereo s16 samples the SPU hands the frontend (SPU::ReadOutput), so two
+     // builds' audio compares byte for byte with cmp
+     const std::string adump = cfg.str("headless.audio_dump", "");
+@@ -98,6 +103,8 @@ int run_headless(Emu& emu, const Config& cfg) {
+     }
+     // render.2d_lazy (on): the 2D thread may finish a frame during the next one; top()/bottom() wait for it
+     if (cfg.flag("render.2d_lazy", true)) emu.set_lazy_2d(true);
++    // (headless.undraw_every: as frontend=kms has it with kms.ff_draw: a 3D frame starts when a line asks for it)
++    if (undraw > 1) emu.set_lazy_3d(true);
+     double worst_w = 1e9, worst_f = 0;
+     long worst_at = 0;
+     // runahead=N (Emu::run_ahead): each frame run N frames ahead and undone, as frontend=kms does; the dumps show the
+@@ -107,6 +114,10 @@ int run_headless(Emu& emu, const Config& cfg) {
+     std::vector<uint32_t> pic[2];
+     const std::string rhash = cfg.str("headless.ram_hash", "");
+     FILE* hf = rhash.empty() ? nullptr : fopen(rhash.c_str(), "w");
++    // headless.vram_hash=<file>: the same with a hash of the video memory (the VRAM banks, the palette, OAM) after
++    // the frame: what a display capture wrote is in it
++    const std::string vhash = cfg.str("headless.vram_hash", "");
++    FILE* vf = vhash.empty() ? nullptr : fopen(vhash.c_str(), "w");
+     long ra_done = 0;
+     double ra_save = 0, ra_load = 0;
+     for (; done < frames && !emu.stopped(); done++) {
+@@ -118,7 +129,9 @@ int run_headless(Emu& emu, const Config& cfg) {
+             emu.set_keys(keys);
+         }
+         if (!ring.empty()) emu.draw_into(ring[done % 4 * 2].data(), ring[done % 4 * 2 + 1].data());
++        if (undraw > 1 && (done + 1) % undraw != 0) emu.set_draw_frame(false);
+         emu.run_frame();
++        emu.set_draw_frame(true);
+         if (ahead) {
+             const size_t px = (size_t)256 * 192 * emu.scale() * emu.scale();
+             const bool ran = emu.run_ahead(ahead, nullptr, [&] {
+@@ -134,6 +147,19 @@ int run_headless(Emu& emu, const Config& cfg) {
+             for (uint32_t i = 0; i < emu.main_ram_size() / 8; i++) h = (h ^ r[i]) * 1099511628211ULL;
+             fprintf(hf, "%ld %016llx\n", done + 1, (unsigned long long)h);
+         }
++        if (vf) {
++            const uint8_t* p[12];
++            size_t n[12];
++            const size_t k = emu.video_memory(p, n, 12);
++            uint64_t h = 1469598103934665603ULL;
++            for (size_t j = 0; j < k; j++)
++                for (size_t i = 0; i + 8 <= n[j]; i += 8) {
++                    uint64_t v;
++                    memcpy(&v, p[j] + i, 8);
++                    h = (h ^ v) * 1099511628211ULL;
++                }
++            fprintf(vf, "%ld %016llx\n", done + 1, (unsigned long long)h);
++        }
+         for (int n; (n = emu.audio(snd.data(), 4096)) > 0;)  // drain it, as a sound device would
+             if (af) fwrite(snd.data(), sizeof(int16_t) * 2, n, af);
+         if (done + 1 == reload && !(emu.save_state(3) && emu.load_state(3)))
+@@ -156,6 +182,7 @@ int run_headless(Emu& emu, const Config& cfg) {
+     }
+     if (af) fclose(af);
+     if (hf) fclose(hf);
++    if (vf) fclose(vf);
+     if (ahead)
+         Log(LogLevel::Info, "[headless] run-ahead %d: %ld of %ld frames, snapshot %.1f MB, save %.2f ms, load %.2f ms on average\n",
+             ahead, ra_done, done, emu.runahead_bytes() / 1048576.0, ra_done ? ra_save / ra_done : 0.0,

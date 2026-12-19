@@ -1,7 +1,7 @@
 From 682d047087d3b183e129de77e1e14eb026a9bd62 Mon Sep 17 00:00:00 2001
 From: BananaDS <bananads@localhost>
 Date: Sat, 19 Dec 2026 16:00:00 +0000
-Subject: [PATCH 32/33] docs/PERF.md: the fast-forward section corrected and
+Subject: [PATCH 32/37] docs/PERF.md: the fast-forward section corrected and
  completed: the six games at 3x as it was meant, the shader's share, the FPS
  counter (draft: no issue number yet)
 MIME-Version: 1.0
