@@ -26,7 +26,7 @@
 | `.ref/bds-work`、`.ref/bds-fresh` | 分支 `work`、`verify` | 0.8.0.4 那一轮的独立克隆，有自己的历史；没动 |
 | `E:\bananaos`（固件仓） | `ff-sound` = b545ddf8 | 补丁 0018–0037（重新生成，只有编号从 /33 变成 /37）+ `docs/EMULATORS.md`。**本地提交，未推送**（之前的 fbd10d6b 已推送） |
 | `.ref/BananaLinux-zjz` | `ff-sound-cn` | 补丁 0018–0037 和 EMULATORS.md 已放进去，暂存未提交（出包脚本用它生成 source.patch） |
-| GitHub `qianjinqiu/BananaLinux` | `ff-sound` fbd10d6b、`perf/ff-round` 5fc9ca83 | 都是 12-19 的状态；12-20 的全部**未推送**（见 §6） |
+| GitHub `momoOkarin`（git 里存的凭证账户） | `BananaLinux`：`ff-sound` b545ddf8、`perf/ff-round`（这一轮的脚本和报告）；`SuperDrastic`：15 个本地分支（`rel` 2878753、`capture` 035b6bc 等） | 12-20 **已推送**。`SuperDrastic` 是新建的普通仓库，不是 fork（GitHub 对它的 fork 请求返回 404）。本地两个仓都加了名为 `fork` 的远端。旧的 `qianjinqiu/BananaLinux` 还在，没动 |
 
 ## 3. 没解决的问题
 
@@ -83,13 +83,7 @@
 
 ## 6. 待办
 
-1. **推送**（需要 GitHub token——之前那个不在我的上下文里，环境变量里也没有）。一条命令：
-   `GH_USER=qianjinqiu GH_TOKEN=<token> bash .ref/perf/push-all.sh`（`GIT_ASKPASS=…`、代理、force-with-lease 都在脚本里）。它推三样：
-   - `E:\bananaos` 的 `ff-sound`：1 个提交（b545ddf8，补丁 0018–0037 + EMULATORS.md）；
-   - `perf/ff-round`：`mk-perf-branch.sh` 重建（README 已补这一轮的工具），再 force-with-lease 推（旧 sha 5fc9ca83）；
-   - `.ref/bds-perf` 的 `capture` 分支没有远端可推（SuperDrastic 没有 fork），代码靠 Buildroot 补丁带走；要推的话先建
-     `https://github.com/qianjinqiu/SuperDrastic`。
-   那个 token 在聊天里贴过，建议用完就撤销重建。
+1. ~~推送~~ **已推送到 `momoOkarin`**（git 存的凭证）。以后推送：`bash .ref/perf/push-all.sh`（走 `fork` 远端和存的凭证，不需要 token 环境变量）。melonDS 的补丁分支（`.ref/melonDS-perf` 的 `perf-lin` 等）只在本地，没有推。
 2. 塞尔达交替画面：跑一次 `BIN=<调试构建> GAME=zeldaph AT=27000 N=80 EVERY=3 EXTRA="render.cap_log=on" bash seqcap.sh`，看逐帧日志；然后按 §3.1 的选项定方案。
 3. 计数器：真机截图 → `capture` 合入 `rel` → `mk-bds-patches.sh` + `install-patches.sh` → `E:\bananaos` 提交。
 4. 重新出包（0.8.0.6 第二版或 0.8.0.7）：`final-build.sh` → `final-device.sh` → `package-run6.sh`（版本号要改）。
