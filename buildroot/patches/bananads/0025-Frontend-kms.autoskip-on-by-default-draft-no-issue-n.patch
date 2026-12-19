@@ -1,0 +1,55 @@
+From 0609c499e931134fee7f833d5f912816a0efbd0f Mon Sep 17 00:00:00 2001
+From: BananaDS <bananads@localhost>
+Date: Sat, 19 Dec 2026 16:00:00 +0000
+Subject: [PATCH 25/28] Frontend: kms.autoskip on by default (draft: no issue
+ number yet)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+At render.scale=4 the render threads cannot draw 60 frames a second of a heavy scene (Pokémon White's saved scene: the
+emulator's thread, the 2D thread and Gengis are 3.2 cores, the panels show 53 and the game runs at 53 frames a second when
+the SoC is cool, at 41 once it is not). With the rule fast-forward has under kms.ff_render=idle — a frame is drawn only while
+the 2D thread has nothing left to draw and the last drawn frame is 0.9 of a refresh old — the game runs at 60.0 frames a
+second and the panels show 24-29: the emulation is the same (the sound tap of 30 emulated seconds is byte for byte what it
+is with the setting off), the frames that could not have been shown in time are not drawn. An emulator that keeps up draws
+every frame, as before; kms.autoskip=off is the old rule (the game waits for its frames).
+---
+ bananads/docs/SETTINGS.md     | 2 +-
+ bananads/src/frontend_kms.cpp | 4 ++--
+ 2 files changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/bananads/docs/SETTINGS.md b/bananads/docs/SETTINGS.md
+index 1ad83ad..b4eac0f 100644
+--- a/bananads/docs/SETTINGS.md
++++ b/bananads/docs/SETTINGS.md
+@@ -171,7 +171,7 @@ key can also come from the environment as `BANANADS_<KEY>` (dots become undersco
+ | `kms.frame_times` | `0` | `N`: every `N` emulated frames a log line with where the wall time of the frames went (mean and max ms), drawn and undrawn (fast-forward's) frames apart: before `run_frame`, `run_frame` itself, after it (the 2D fence, the publish) and the pacer's wait. Measures only |
+ | `kms.ff_auto` | (none) | a measurement aid, for a run started from a script: `<on>` or `<on>:<off>` (emulated frames from the start): fast-forward turns itself on, at `kms.ff_speed`'s speed, when the emulator's thread reaches the first frame, and off at the second, as R2 or F + X would (a log line says so). Unset: nothing |
+ | `kms.ff_render` | `idle` | (fast-forward with `kms.ff_draw`) `wait`, as before: every frame's end waits for the drawing of the frame before, so the emulator never runs more than a frame ahead of the render threads; at 4x, where the drawn frame before is still being rasterized then, the emulator's thread sat out every frame in between (Pokémon White at 4x: 57 emulated/s with the four cores 289% busy). `idle`: a frame fast-forward would draw is drawn only while the 2D thread has nothing left to draw, and a frame that isn't drawn waits for nothing: the emulator's thread runs at its own pace and the render threads follow it. Fewer frames shown (one each time the last one's 3D is done: about 35 a second there, where the panels refresh 60 times), as many emulated as the emulator can run. A frame that has to be drawn whatever (a savestate's, the menu's, a display capture's) waits for the frames before it. The frame shown is still drawn from memory as it was at its own lines' time, as with every `kms.ff_draw` mode. No effect without fast-forward |
+-| `kms.autoskip` | `off` | `kms.ff_render=idle`'s rule at normal speed: a frame is drawn only while the 2D thread has nothing left to draw and the last drawn frame is 0.9 of a refresh old, and one that isn't is emulated without being drawn, as fast-forward's are. Without it, a frame whose drawing the render threads can't finish before the next one waits for them and the game runs slow: at render.scale 4 in heavy scenes (Pokémon White's field) the panels show 30 frames a second and the game runs at half speed; with it the game keeps its speed and the panels show about 30 frames a second. An emulator that keeps up draws every frame, as before. A drawn frame's 3D is started by its first line, as under fast-forward (one frame newer against the 2D layers than a frame started at line 215), and a frame that has to be drawn whatever (a savestate's, the menu's, a display capture's) waits for the frames before it. Off with `kms.lowlat` and run-ahead. The emulation, the sound and the saves are the same either way |
++| `kms.autoskip` | `on` | `kms.ff_render=idle`'s rule at normal speed: a frame is drawn only while the 2D thread has nothing left to draw and the last drawn frame is 0.9 of a refresh old, and one that isn't is emulated without being drawn, as fast-forward's are. Without it, a frame whose drawing the render threads can't finish before the next one waits for them and the game runs slow: at render.scale 4 in heavy scenes (Pokémon White's field) the panels show 30 frames a second and the game runs at half speed; with it the game keeps its speed and the panels show about 30 frames a second. An emulator that keeps up draws every frame, as before. A drawn frame's 3D is started by its first line, as under fast-forward (one frame newer against the 2D layers than a frame started at line 215), and a frame that has to be drawn whatever (a savestate's, the menu's, a display capture's) waits for the frames before it. Off with `kms.lowlat` and run-ahead. The emulation, the sound and the saves are the same either way |
+ | `kms.rgb565` | `auto` | (2026-11-01: `auto` = render.scale 3 and 4, also with `kms.grid_cpu`'s grid at 4x (NEON grid writers to RGB565, its colours to 5/6/5 bits); `on` adds 2x, where it measured neutral; all checked exact by render.2d_verify and the self-test) at render.scale 4, with the frames drawn straight into the scanout buffers (the Banana 2D engine, the plane scaling), no shader on and no run-ahead: the frames are RGB565 (16-bit) scanout buffers instead of XRGB8888, half the bytes for the 2D thread to write and the display to read (4x is memory-bandwidth bound). The 4x NEON writers pack the 6-bit channels directly (red/blue truncated to 5 bits, green whole): every 2D pixel keeps its DS colour exactly (the DS's 2D red/blue are 5-bit); only the 3D layer's and master brightness's odd red/blue levels lose their lowest bit (-4/255). Checked when it turns on (log `[2d] kms.rgb565: the RGB565 writers agree ...`, else 32-bit) and, with `render.2d_verify`, on every line (`[2d-verify] rgb565`). A shader chosen in the menu switches the frames back to 32-bit between frames (and to RGB565 again at None). Screenshots, the menu's picture, save-state pictures and the overlay convert. `auto` and `on`: the same; `off`: 32-bit always. Emulation (the sound tap) unchanged |
+ | `kms.shader_fast` | `on` | with `kms.shader=ds-grid-2x` on a 4x panel (the RG DS Plus's 1024x768): a built-in faster twin of the shader (src/shader.c: no per-pixel scale/letterbox/cell arithmetic, GL_NEAREST fetch, constants folded) draws instead, but only after a self-test at the first frame drew a test picture (every 8-bit level of every channel at every cell position) through the file's shader and the twin and compared the read-back byte for byte; the log says which twin passed, or that none did (then the file's shader draws). `off`: the file's shader always |
+ | `kms.shader_clear` | `on` | with a shader: clear each panel's output buffer before the shader's quad, so the GPU (tile-based) doesn't read the buffer's old contents back first. Same picture (the quad covers every pixel, no blending) |
+diff --git a/bananads/src/frontend_kms.cpp b/bananads/src/frontend_kms.cpp
+index eed44bc..1ec7ae2 100644
+--- a/bananads/src/frontend_kms.cpp
++++ b/bananads/src/frontend_kms.cpp
+@@ -2061,14 +2061,14 @@ int run_kms(Emu& emu, const Config& cfg) {
+     // that has to be drawn whatever (a savestate's, the menu's, a display capture's) waits for the frames before it
+     // (Emu::wait_render), so its first line still asks for its own 3D rows during its own frame
+     const bool ff_idle = ff_draw_can && cfg.str("kms.ff_render", "idle") == "idle";
+-    // kms.autoskip (off): the same at normal speed. Without it a frame whose drawing the render threads can't finish
++    // kms.autoskip (on): the same at normal speed. Without it a frame whose drawing the render threads can't finish
+     // before the next one waits for them (render.2d_lazy's fence), and the game runs slow: at 4x in heavy scenes the
+     // panels show 30 frames a second and the game runs at half speed. With it a frame is drawn only while the 2D
+     // thread has nothing left to draw and the last drawn frame is 0.9 of a refresh old (so an emulator that keeps
+     // up draws every frame, as before); the others are emulated without being drawn, as fast-forward's are: the
+     // game keeps its speed and the panels show fewer, evenly spread frames (about 30 a second there). Not with
+     // kms.lowlat or run-ahead
+-    const bool autoskip = ff_idle && !lowlat && ra_n == 0 && cfg.flag("kms.autoskip", false);
++    const bool autoskip = ff_idle && !lowlat && ra_n == 0 && cfg.flag("kms.autoskip", true);
+     if (ff_draw_can)
+         Log(LogLevel::Info, "[kms] ff_render: %s\n", ff_idle ? "a frame is drawn while the 2D thread is idle; the others wait for nothing" :
+                                                               "every frame's end waits for the frame before's drawing");

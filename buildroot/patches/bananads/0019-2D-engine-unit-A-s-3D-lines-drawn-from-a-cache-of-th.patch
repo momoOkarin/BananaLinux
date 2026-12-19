@@ -1,0 +1,421 @@
+From 725e8f60ae8aa3e4503132a82bc725019f167222 Mon Sep 17 00:00:00 2001
+From: BananaDS <bananads@localhost>
+Date: Sat, 19 Dec 2026 16:00:00 +0000
+Subject: [PATCH 19/28] 2D engine: unit A's 3D lines drawn from a cache of
+ their split products (render.2d_skip_a, draft: no issue number yet)
+
+At 3x/4x with the 2D thread and render.2d_fast, a unit-A line whose 2D inputs are all as when it was
+cached (the same key as unit B's DrawBCached: the registers with what Prepare* found changed, the copy
+log's records that change unit A's copies byte for byte, the sprite line before it, the engine's epoch)
+keeps PrepareSplit's products (Below/Above top and second, the 3D step's Win3D, the effects' window
+mask) and only the 16 quarter composites against the new 3D rows, the effects and the emit run.
+DrawACached on the 2D thread, SplitSave/Capture/Restore/Quarters in the engine; GenA counted in
+ApplyLog beside GenB; the generation bumped when display capture leaves unit A's copies written
+directly. Lines with OBJ mosaic, without a 3D step, or whose 3D step a full layer covers are always
+drawn and never cached. render.2d_verify's sixth check (a-cache) redraws every hit the reference way
+and compares all quarters. Default off: the old behaviour.
+---
+ bananads/docs/SETTINGS.md       |   3 +-
+ bananads/gpu2d/GPU2D_Banana.cpp |  60 +++++++++++++++-
+ bananads/gpu2d/GPU2D_Banana.h   |  16 +++++
+ bananads/gpu2d/GPU_Banana.cpp   | 118 +++++++++++++++++++++++++++++++-
+ bananads/gpu2d/GPU_Banana.h     |  17 +++++
+ bananads/src/emu.cpp            |   5 ++
+ 6 files changed, 214 insertions(+), 5 deletions(-)
+
+diff --git a/bananads/docs/SETTINGS.md b/bananads/docs/SETTINGS.md
+index 80bde92..f0d4a34 100644
+--- a/bananads/docs/SETTINGS.md
++++ b/bananads/docs/SETTINGS.md
+@@ -76,8 +76,9 @@ key can also come from the environment as `BANANADS_<KEY>` (dots become undersco
+ | `render.2d_ring` | `split` | with `render.2d_thread`, where the job ring's counters live: `split` puts the ones the emulator's thread writes for every job (Head) and the ones the 2D thread writes (Tail, the copy log's read position) on cache lines of their own, and the emulator's thread reads the 2D thread's again only when the ring or the log looks full by the values it last read; `shared` is the old layout (Head, Tail, `Kicked` and the mutex on one line, each read every time). The same jobs in the same order, so the same pictures; it only changes how often a cache line moves between the two cores |
+ | `render.2d_merge` | `on` | with `render.2d_thread`, one job per line: the scanline and the sprite line `GPU::StartHBlank` prepares right after it go to the 2D thread together (drawn in that order, each after the copy log up to its own point, as two jobs were), and jobs are handed over (the ring's head published) only when the 2D thread is woken (`render.2d_kick`, VBlank, the swap, before any wait), not with a store-release per job; the job ring is also smaller (the 3D-line and display-line copies live in arrays of their own). `off`: a job per scanline and per sprite line, each published at once. Same jobs in the same order, so the same pictures |
+ | `render.2d_skip` | `on` | with `render.2d_thread`, unit B (the 2D engine without 3D) draws its scanlines into a line cache of its own, and a line whose inputs are all as when it was cached (the line's registers with what `Prepare*` found changed, the sprite line before it, the unit's memory copies: the copy log's records that change them byte for byte are counted, the engine's state) is taken from the cache instead of being drawn again; lines with OBJ mosaic are always drawn. The `[2d]` line at exit counts the lines taken from the cache. Same pictures |
++| `render.2d_skip_a` | `off` | at `render.scale=3`/`4` with `render.2d_thread` and `render.2d_fast`, the same cache for unit A's lines that show the 3D layer: a line whose 2D inputs are all as when it was cached (the same key as `render.2d_skip`, over unit A's own copies) keeps the split compositing's products (the 2D layers under and over the 3D step, the 3D step's and the effects' window masks, ~1 MB for the 192 lines) and only the 16 quarter composites against the new 3D rows, the colour effects and the emit run. Lines with OBJ mosaic, without a 3D step, or whose 3D step a full layer covers are always drawn. The `[2d]` line at exit counts the lines taken from the cache, why the others were drawn, and the lines without a 3D step. Same pictures |
+ | `render.2d_out_skip` | `on` | at `render.scale=3`/`4` with `render.2d_skip`, drawing straight into the frontend's buffers (KMS without a CPU copy): a unit B line taken from the line cache is not written again into a buffer whose row already holds it (16 KB a line at 4x). Kept per buffer (up to 8) and row: the cached line's version, the master brightness and the display bit it was written with; unit A writing that row, a fill, and the frontend writing into the buffer (the FPS counter / pop-ups, a run-ahead copy, a new buffer: `Emu::output_touched`) make it unknown again. The `[2d]` line at exit counts the rows not written. Same pictures |
+-| `render.2d_verify` | `off` | tests: the Banana 2D engine's 3x/4x fast paths checked on every line against the reference way (the 3D layer composited through `BGLine(0)` + `ApplyWindow` under windows; a row `render.2d_out_skip` didn't write against a fresh one), the differing lines counted in `[2d-verify]` log lines. Slow (reads the scanout buffers back) |
++| `render.2d_verify` | `off` | tests: the Banana 2D engine's 3x/4x fast paths checked on every line against the reference way (the 3D layer composited through `BGLine(0)` + `ApplyWindow` under windows; a row `render.2d_out_skip` didn't write against a fresh one; a `render.2d_skip_a` cache hit against the line drawn the reference way, all 3x/4x quarters), the differing lines counted in `[2d-verify]` log lines. Slow (reads the scanout buffers back) |
+ | `render.2d_test_delay` | `0` | tests only: with `render.2d_thread`, the 2D thread sleeps this many microseconds after each job, so it falls behind and the job ring fills every frame: the checks then reach the ring's full path (e.g. 150 under qemu: Mario Kart DS's scene waits on a full ring ~330k times in 2100 frames). The same pictures, slower |
+ | `render.3d_wait2d` | `on` | with `render.3d_share`, the 2D thread waits for each line's Gengis bin before compositing it, not the emulator's thread; the emulator waits for the 3D frame only at VBlank (before the geometry engine's next frame). Same pictures |
+ | `render.cap_unit_a` | `off` | with the 2D thread: unit A is drawn on the emulator's thread for a display capture only on the lines whose capture reads unit A's picture (source A = the graphics screen, DISPCAPCNT bit 24 clear, modes 0, 2, 3, within the capture's height). A capture of the 3D layer alone or of source B (VRAM or the main memory display FIFO) is done on the emulator's thread with unit A left on the 2D thread. `off`: unit A on the emulator's thread whenever capture is on (the old rule). Same pictures |
+diff --git a/bananads/gpu2d/GPU2D_Banana.cpp b/bananads/gpu2d/GPU2D_Banana.cpp
+index aedfb6f..1b1b47b 100644
+--- a/bananads/gpu2d/GPU2D_Banana.cpp
++++ b/bananads/gpu2d/GPU2D_Banana.cpp
+@@ -131,10 +131,10 @@ bool Banana2DFast = true;
+ bool Banana2DVerify = false;
+ 
+ // render.2d_verify's counters: per check, lines checked and lines that differed; a log line every 2^16 checks
+-static std::atomic<u64> VerifyN[5], VerifyBad[5];
++static std::atomic<u64> VerifyN[6], VerifyBad[6];
+ void Banana2DVerifyCount(int what, bool same)
+ {
+-    static const char* const names[5] = { "raw3d-win", "emit-a", "emit-b", "b-cache", "rgb565" };
++    static const char* const names[6] = { "raw3d-win", "emit-a", "emit-b", "b-cache", "rgb565", "a-cache" };
+     u64 n = ++VerifyN[what];
+     if (!same) VerifyBad[what]++;
+     if (!same && VerifyBad[what] <= 4)
+@@ -2954,6 +2954,7 @@ void BananaRenderer2D::DrawScanlineFrom(u32 line, const Banana2DRegs& regs, cons
+     Line3D = line3d;
+     u32* dst = dstOverride ? dstOverride : Parent.Output2D[GPU2D.Num];
+     HiLines = 1;
++    SplitWas = 0;   // (render.2d_skip_a: what kind of line this was; the tails below know)
+ 
+     if (!R.Enabled)
+     {
+@@ -3071,6 +3072,7 @@ void BananaRenderer2D::DrawScanlineFrom(u32 line, const Banana2DRegs& regs, cons
+     // A and shows the VRAM bank it captured into, every line on the emulator's thread)
+     if (!q3d || !drew3d || (BananaHiresShown && ((R.DispCnt >> 16) & 0x3) != 1))
+     {
++        SplitWas = drew3d ? 2 : 0;
+         CompositeTo(dst);
+         if (Banana2DVerify && Raw3D && WindowsOn)
+         {
+@@ -3088,10 +3090,12 @@ void BananaRenderer2D::DrawScanlineFrom(u32 line, const Banana2DRegs& regs, cons
+         if (sp == 2)
+         {
+             // (a full layer covers the 3D one: every quarter's picture is quarter 0's, which EmitAN repeats)
++            SplitWas = 2;
+             CompositeTo(dst);
+             if (Banana2DVerify) VerifyRaw3D(dst, q3d, true);
+             return;
+         }
++        SplitWas = 1;
+     }
+     CompositeTo(dst);
+     for (int q = 1; q < HiN; q++)
+@@ -3108,6 +3112,7 @@ void BananaRenderer2D::DrawScanlineFrom(u32 line, const Banana2DRegs& regs, cons
+     HiLines = HiN;
+     bool split = SplitReady;
+     SplitReady = false;
++    if (!split) SplitWas = 2;   // (2x, or 3D through BGLine(0), or the portable compositor: no split products)
+     if (Banana2DVerify && Raw3D && (WindowsOn || split)) VerifyRaw3D(dst, q3d, false);
+ }
+ 
+@@ -3133,6 +3138,57 @@ void BananaRenderer2D::VerifyRaw3D(const u32* dst, const u32* const* q3d, bool a
+     Banana2DVerifyCount(0, same);
+ }
+ 
++// render.2d_skip_a: the split products of the line just drawn (PrepareSplit left them: SplitWas 1) kept, so a later
++// line with the same 2D inputs (BananaRenderer::DrawACached's key) can composite its quarters against its own 3D
++// rows without drawing the layers again. The window mask too: the effects passes apply it to blending/brightness
++void BananaRenderer2D::SplitCapture(SplitSave& s) const
++{
++    memcpy(s.BelowTop, BelowTop, sizeof(s.BelowTop));
++    memcpy(s.BelowSec, BelowSec, sizeof(s.BelowSec));
++    memcpy(s.AboveTop, AboveTop, sizeof(s.AboveTop));
++    memcpy(s.AboveSec, AboveSec, sizeof(s.AboveSec));
++    memcpy(s.Win3D, Win3D, sizeof(s.Win3D));
++    memcpy(s.WindowMask, WindowMask, sizeof(s.WindowMask));
++}
++
++// the products of a cached line put back, with the split state as PrepareSplit left it (the effect constants the
++// passes read are R's, and SplitSecond/SplitWin are functions of the key's registers). false: the line can't be
++// the save's (unit off or forced blank: never a split line)
++bool BananaRenderer2D::SplitRestore(const Banana2DRegs& regs, const SplitSave& s)
++{
++    if (!regs.Enabled || regs.ForcedBlank)
++        return false;
++    R = regs;
++    Raw3D = true;
++    WindowsOn = (regs.DispCnt & 0xE000) != 0;
++    SplitReady = true;
++    SplitSecond = (regs.BlendCnt & 0x3F00) != 0;
++    SplitWin = WindowsOn ? Win3D : nullptr;
++    memcpy(BelowTop, s.BelowTop, sizeof(s.BelowTop));
++    memcpy(BelowSec, s.BelowSec, sizeof(s.BelowSec));
++    memcpy(AboveTop, s.AboveTop, sizeof(s.AboveTop));
++    memcpy(AboveSec, s.AboveSec, sizeof(s.AboveSec));
++    memcpy(Win3D, s.Win3D, sizeof(s.Win3D));
++    memcpy(WindowMask, s.WindowMask, sizeof(s.WindowMask));
++    return true;
++}
++
++// the quarters of a restored split: quarter 0 into Output2D, the others into HiOut, each against its own 3D rows —
++// the tail of DrawScanlineFrom's split path, whose per-layer work the cache hit skipped
++void BananaRenderer2D::SplitQuarters(const u32* line3d, const u32* const* q3d)
++{
++    Line3D = line3d;
++    CompositeTo(Parent.Output2D[GPU2D.Num]);
++    for (int q = 1; q < HiN; q++)
++    {
++        Line3D = q3d[q];
++        CompositeTo(HiOut[q - 1]);
++    }
++    Line3D = line3d;
++    HiLines = HiN;
++    SplitReady = false;
++}
++
+ // the layers drawn by DrawScanlineFrom composited into dst, with the colour effects
+ void BananaRenderer2D::CompositeTo(u32* dst)
+ {
+diff --git a/bananads/gpu2d/GPU2D_Banana.h b/bananads/gpu2d/GPU2D_Banana.h
+index 5c3607e..d8a5965 100644
+--- a/bananads/gpu2d/GPU2D_Banana.h
++++ b/bananads/gpu2d/GPU2D_Banana.h
+@@ -126,6 +126,22 @@ public:
+     void DrawScanlineFrom(u32 line, const Banana2DRegs& regs, const u32* line3d, const u32* const* q3d = nullptr,
+                           u32* dstOverride = nullptr);
+     void ScanlineState(const Banana2DRegs& regs);  // render.2d_skip: DrawScanlineFrom's state, without drawing
++    // render.2d_skip_a: one 3D line's split products (PrepareSplit's), kept so the line can be redrawn from the
++    // cache when only its 3D rows changed (BananaRenderer::DrawACached): nothing here reads the 3D layer, and the
++    // effect constants are the key's registers. ~5.4 KB a line, ~1.0 MB for the 192 lines
++    struct SplitSave
++    {
++        alignas(16) u32 BelowTop[256];
++        alignas(16) u32 BelowSec[256];
++        alignas(16) u32 AboveTop[256];
++        alignas(16) u32 AboveSec[256];
++        alignas(16) u32 Win3D[256];
++        alignas(16) u8 WindowMask[256];
++    };
++    void SplitCapture(SplitSave& s) const;                 // after a drawn line whose split ran (SplitWas 1)
++    bool SplitRestore(const Banana2DRegs& regs, const SplitSave& s);  // the products back; false: not a split line
++    void SplitQuarters(const u32* line3d, const u32* const* q3d);     // a restored split against the line's 3D rows
++    int SplitWas = 0;   // the line DrawScanlineFrom just drew: 1 split (cacheable), 2 3D drawn without one, 0 none
+     bool InCopies(const void* p) const;
+     int CopyRegion(const void* p) const;
+     // render.2d_skip at 3x/4x (fast paths): what a scanline reads of the sprite line drawn before it, kept per line
+diff --git a/bananads/gpu2d/GPU_Banana.cpp b/bananads/gpu2d/GPU_Banana.cpp
+index 1f0c4a5..6ff8552 100644
+--- a/bananads/gpu2d/GPU_Banana.cpp
++++ b/bananads/gpu2d/GPU_Banana.cpp
+@@ -1394,7 +1394,13 @@ void BananaRenderer::SetAInPlace(bool on)
+         a.SetCopyFn(DirectCopy, nullptr);
+     }
+     else
++    {
+         a.SetCopyFn(CopyHook, this);  // (the 2D thread sees what was drawn here through the next job's release)
++        // (render.2d_skip_a: the capture wrote unit A's copies directly, without log records: their generation
++        // moves, so no cached line older than the capture can match)
++        GenA++;
++        GenANoObj++;
++    }
+     AInPlace = on;
+ }
+ 
+@@ -1583,6 +1589,13 @@ void BananaRenderer::Execute(Job& job)
+             SprKeyB.Gen = GenB;
+             SprKeyB.Regs = job.SRegs[1];
+         }
++        if (SkipAing && doA)
++        {
++            // (render.2d_skip_a: the same for unit A's split products)
++            SprKeyA.Line = job.SpriteLine;
++            SprKeyA.Gen = GenA;
++            SprKeyA.Regs = job.SRegs[0];
++        }
+     }
+ }
+ 
+@@ -1631,6 +1644,71 @@ const u32* BananaRenderer::DrawBCached(Job& job, BananaRenderer2D& b)
+     return dst;
+ }
+ 
++// render.2d_skip_a (the 2D thread): unit A's 3D lines drawn from the split cache when everything but the 3D rows
++// is as it was when the cached line was drawn: the same key as unit B's DrawBCached (the registers with what
++// Prepare* found changed, the copy log's records that change the unit's copies byte for byte, the sprite line
++// before it, the engine's epoch), over unit A's own copies. The cached products (PrepareSplit's Below/Above, the
++// 3D step's window mask, the effects' window mask) don't read the 3D layer, so a hit skips the BG layer draws,
++// ApplyWindow, ResolveSprites and both split composites; SplitQuarters still composites the 16 quarters against
++// the new 3D rows and the effects and emit run on them. A line whose split didn't run (no 3D step, or the 3D step
++// under a full layer) is never cached: its picture isn't the products'
++void BananaRenderer::DrawACached(Job& job, BananaRenderer2D& a)
++{
++    LineKey& k = KeysA[job.Line];
++    LineKey cur;
++    memset(&cur, 0, sizeof(cur));
++    cur.Epoch = a.CacheEpoch;
++    cur.Valid = 1;
++    cur.GenScan = SnapKeys ? GenANoObj : GenA;
++    if (!SnapKeys) cur.Spr = SprKeyA;
++    cur.Regs = job.Regs[0];
++    // (OBJ mosaic rewrites the whole sprite line in place as the line is drawn: such lines are always drawn)
++    if (!job.Regs[0].OBJMosaicSize[0] && memcmp(&cur, &k, sizeof(cur)) == 0 &&
++        (!SnapKeys || a.SprSnapSame(SnapA[job.Line])) && a.SplitRestore(job.Regs[0], SaveA[job.Line]))
++    {
++        a.ScanlineState(job.Regs[0]);   // (the palette conversions and ext-pal invalidations the draw would have done)
++        a.SplitQuarters(job.Q3D[0], Quarter ? job.Q3D : nullptr);
++        StatSkippedA++;
++        if (Banana2DVerify)
++        {
++            // (render.2d_verify: the line drawn the reference way against the cached one, all quarters: the cached
++            // pictures snapshotted, the line drawn again, every quarter compared)
++            static thread_local std::unique_ptr<u32[]> snap;
++            if (!snap) snap = std::make_unique<u32[]>(16 * 256);
++            int nq = a.HiLines;
++            for (int q = 0; q < nq; q++)
++                memcpy(snap.get() + q * 256, q ? a.HiOut[q - 1] : Output2D[0], 256 * sizeof(u32));
++            alignas(16) u32 ref[256];
++            a.DrawScanlineFrom(job.Line, job.Regs[0], job.Q3D[0], Quarter ? job.Q3D : nullptr, ref);
++            bool same = memcmp(ref, snap.get(), 256 * sizeof(u32)) == 0;
++            for (int q = 1; q < nq && same; q++)
++                same = memcmp(snap.get() + q * 256, a.HiOut[q - 1], 256 * sizeof(u32)) == 0;
++            Banana2DVerifyCount(5, same);
++        }
++        return;
++    }
++    if (SnapKeys) a.SprSnapStore(SnapA[job.Line]);
++    if (k.Epoch != cur.Epoch || !k.Valid) StatMissA[0]++;
++    else
++    {
++        if (k.GenScan != cur.GenScan) StatMissA[1]++;
++        if (memcmp(&k.Spr, &cur.Spr, sizeof(cur.Spr))) StatMissA[2]++;
++        if (memcmp(&k.Regs, &cur.Regs, sizeof(cur.Regs))) StatMissA[3]++;
++    }
++    a.DrawScanlineFrom(job.Line, job.Regs[0], job.Q3D[0], Quarter ? job.Q3D : nullptr);
++    if (a.SplitWas == 1)
++    {
++        a.SplitCapture(SaveA[job.Line]);
++        memcpy(&k, &cur, sizeof(k));
++    }
++    else
++    {
++        k.Valid = 0;   // (nothing cached: a later line of the same inputs must not take the old products)
++        if (a.SplitWas == 0) StatANo3D++;
++        else StatAPlain++;
++    }
++}
++
+ // ---- render.2d_out_skip (the 2D thread, but OutputTouched) ----
+ 
+ void BananaRenderer::OutReset()
+@@ -1744,7 +1822,10 @@ void BananaRenderer::ExecuteScanline(Job& job, BananaRenderer2D& a, BananaRender
+     if (job.Line < 192)
+     {
+         if (doA && job.WaitRows) WaitRows(QuarterCtx, job.Line, job.RowsGen);
+-        if (doA) a.DrawScanlineFrom(job.Line, job.Regs[0], job.Q3D[0], Quarter ? job.Q3D : nullptr);
++        if (doA && SkipAing)
++            DrawACached(job, a);
++        else if (doA)
++            a.DrawScanlineFrom(job.Line, job.Regs[0], job.Q3D[0], Quarter ? job.Q3D : nullptr);
+         const u32* srcB = nullptr;
+         if (Skipping)
+             srcB = DrawBCached(job, b);
+@@ -1871,11 +1952,24 @@ void BananaRenderer::SetThreaded2D(bool on)
+     }
+     if (Skipping)
+         memset(KeysB.get(), 0, 192 * sizeof(LineKey));  // (Valid 0: nothing cached)
++    SkipAing = SkipA && Sc >= 3 && Banana2DFast;   // (the split compositing is 3x/4x and render.2d_fast's)
++    if (SkipAing && !SaveA)
++    {
++        SaveA = std::make_unique<BananaRenderer2D::SplitSave[]>(192);
++        KeysA = std::make_unique<LineKey[]>(192);
++    }
++    if (SkipAing)
++        memset(KeysA.get(), 0, 192 * sizeof(LineKey));  // (Valid 0: nothing cached)
+     SnapKeys = Skipping && OutSkipOn && Sc >= 3 && Banana2DFast;
+     if (SnapKeys)
+     {
+         if (!SnapB) SnapB = std::make_unique<BananaRenderer2D::SprSnap[]>(192);
+         for (int i = 0; i < 192; i++) SnapB[i].Valid = 0;
++        if (SkipAing)
++        {
++            if (!SnapA) SnapA = std::make_unique<BananaRenderer2D::SprSnap[]>(192);
++            for (int i = 0; i < 192; i++) SnapA[i].Valid = 0;
++        }
+     }
+     OutSkipping = Skipping && OutSkipOn;
+     if (OutSkipping && !OutSlots)
+@@ -1889,6 +1983,8 @@ void BananaRenderer::SetThreaded2D(bool on)
+         memset(VerB.get(), 0, 192 * sizeof(u64));
+     }
+     memset(&SprKeyB, 0, sizeof(SprKeyB));
++    memset(&SprKeyA, 0, sizeof(SprKeyA));
++    GenA = GenANoObj = 0;   // (the keys were cleared with it)
+     KickPending = false;
+     Quit = false;
+     AInPlace = false;
+@@ -1926,6 +2022,16 @@ void BananaRenderer::StopWorker()
+                       (unsigned long long)StatGenRegion[0], (unsigned long long)StatGenRegion[1],
+                       (unsigned long long)StatGenRegion[2], (unsigned long long)StatGenRegion[3],
+                       (unsigned long long)StatGenRegion[4], (unsigned long long)StatGenRegion[5]);
++    if (SkipAing)
++        Platform::Log(Platform::LogLevel::Info, "[2d] unit A 3D lines from the split cache (render.2d_skip_a): %llu, drawn: "
++                      "new/epoch %llu, memory %llu, sprite line %llu, registers %llu (overlap); without a 3D step %llu, 3D "
++                      "without a split %llu; memory changes by region: BG %llu OBJ %llu BGext %llu OBJext %llu pal %llu "
++                      "OAM %llu\n", (unsigned long long)StatSkippedA, (unsigned long long)StatMissA[0],
++                      (unsigned long long)StatMissA[1], (unsigned long long)StatMissA[2], (unsigned long long)StatMissA[3],
++                      (unsigned long long)StatANo3D, (unsigned long long)StatAPlain,
++                      (unsigned long long)StatGenRegionA[0], (unsigned long long)StatGenRegionA[1],
++                      (unsigned long long)StatGenRegionA[2], (unsigned long long)StatGenRegionA[3],
++                      (unsigned long long)StatGenRegionA[4], (unsigned long long)StatGenRegionA[5]);
+     if (OutSkipping)
+         Platform::Log(Platform::LogLevel::Info, "[2d] %llu of unit B's lines already in the frontend's buffer, not written "
+                       "again (render.2d_out_skip)\n", (unsigned long long)StatOutSkipped);
+@@ -1994,7 +2100,8 @@ void BananaRenderer::ApplyLog(u64 end)
+             continue;
+         }
+         const u8* src = &Log[pos + sizeof(LogRecord)];
+-        // (render.2d_skip: a record that changes unit B's copies)
++        // (render.2d_skip / render.2d_skip_a: a record that changes an engine's copies. The two engines' copies
++        // don't overlap, so at most one of the two tests fires)
+         if (Skipping && static_cast<BananaRenderer2D&>(*Rend2D_B).InCopies(r.Dst) && memcmp(r.Dst, src, r.Len))
+         {
+             GenB++;
+@@ -2002,6 +2109,13 @@ void BananaRenderer::ApplyLog(u64 end)
+             if (rg >= 0) StatGenRegion[rg]++;
+             if (rg != 1 && rg != 5) GenBNoObj++;   // (OBJ VRAM and OAM: only sprite lines read them)
+         }
++        else if (SkipAing && static_cast<BananaRenderer2D&>(*Rend2D_A).InCopies(r.Dst) && memcmp(r.Dst, src, r.Len))
++        {
++            GenA++;
++            int rg = static_cast<BananaRenderer2D&>(*Rend2D_A).CopyRegion(r.Dst);
++            if (rg >= 0) StatGenRegionA[rg]++;
++            if (rg != 1 && rg != 5) GenANoObj++;
++        }
+         memcpy(r.Dst, src, r.Len);
+         rd += sizeof(LogRecord) + ((r.Len + 15) & ~15ull);
+     }
+diff --git a/bananads/gpu2d/GPU_Banana.h b/bananads/gpu2d/GPU_Banana.h
+index a273e5c..66028ca 100644
+--- a/bananads/gpu2d/GPU_Banana.h
++++ b/bananads/gpu2d/GPU_Banana.h
+@@ -102,6 +102,7 @@ public:
+     void SetMerge(bool on) { Merge = on; }
+     void SetOutSkip(bool on) { OutSkipOn = on; }  // render.2d_out_skip; takes effect when the 2D thread starts
+     void SetSkip(bool on) { SkipLines = on; }  // render.2d_skip; takes effect when the 2D thread starts  // render.2d_merge; takes effect when the 2D thread starts
++    void SetSkipA(bool on) { SkipA = on; }     // render.2d_skip_a; takes effect when the 2D thread starts
+     // render.2d_test_delay (tests only): the 2D thread sleeps this many microseconds after each job, so that it falls
+     // behind and the ring and the log fill (their full paths are rare otherwise). The same pictures, slower.
+     void SetTestDelay(u32 us) { TestDelayUs = us; }
+@@ -241,6 +242,22 @@ private:
+     std::unique_ptr<BananaRenderer2D::SprSnap[]> SnapB;   // [192]
+     u64 StatMiss[4] = {}, StatGenRegion[6] = {};   // (render.2d_skip: why lines were drawn; GenB by region)
+     const u32* DrawBCached(Job& job, BananaRenderer2D& b);
++    // render.2d_skip_a (default off; 3x/4x with the 2D thread and render.2d_fast): unit A's 3D lines drawn from a
++    // cache of their split products (BananaRenderer2D::SplitSave) when everything but the 3D rows is as it was when
++    // the line was cached: the same key as unit B's DrawBCached, over unit A's own copies (GenA counts the copy
++    // log's records that change them byte for byte). A hit skips the BG layer draws, the window work, the sprite
++    // resolve and both split composites; the quarter composites, the effects and the emit still run (they need the
++    // 3D pixels, which are new every frame). Same pictures
++    bool SkipA = false, SkipAing = false;
++    std::unique_ptr<LineKey[]> KeysA;                   // [192]
++    std::unique_ptr<BananaRenderer2D::SplitSave[]> SaveA;   // [192]
++    std::unique_ptr<BananaRenderer2D::SprSnap[]> SnapA;     // [192] (SnapKeys: the sprite line by what it drew)
++    SprKey SprKeyA;                     // the last sprite line unit A drew
++    u64 GenA = 0, GenANoObj = 0;        // records of the copy log that changed unit A's copies (the latter: but OBJ VRAM and OAM)
++    u64 StatSkippedA = 0;
++    u64 StatMissA[4] = {}, StatGenRegionA[6] = {};   // why unit A's lines were drawn; GenA by region
++    u64 StatANo3D = 0, StatAPlain = 0;  // lines drawn without a 3D step, and with one but no split products
++    void DrawACached(Job& job, BananaRenderer2D& a);
+     // render.2d_out_skip (default on; at 3x/4x with render.2d_skip, drawing into the frontend's buffers): unit B's line
+     // isn't written again into a buffer whose row already holds it. Per buffer (the frontend's slots, up to 8) and
+     // row: the cached line's version (VerB, new each time DrawBCached draws the line), brightness and display bit it
+diff --git a/bananads/src/emu.cpp b/bananads/src/emu.cpp
+index 1e6f67c..815c0cc 100644
+--- a/bananads/src/emu.cpp
++++ b/bananads/src/emu.cpp
+@@ -1284,6 +1284,11 @@ bool Emu::load_rom(const std::string& path) {
+     // from a line cache instead of being drawn again (the copy log's records compared byte for byte). Same pictures
+     if (banana2d) banana_->SetSkip(cfg_.flag("render.2d_skip", true));
+     if (banana2d) banana_->SetOutSkip(cfg_.flag("render.2d_out_skip", true));
++    // render.2d_skip_a (off): with the 2D thread at 3x/4x, unit A's 3D lines whose registers, memory and sprite line
++    // are as when last drawn (the copy log's records compared byte for byte, unit A's copies) come from a cache of
++    // their split products, and only the quarter composites, the effects and the emit run (they need the new 3D
++    // rows). Same pictures; the [2d] line at exit counts the lines taken from the cache
++    if (banana2d) banana_->SetSkipA(cfg_.flag("render.2d_skip_a", false));
+     // render.2d_test_delay (tests only, default 0): the 2D thread sleeps this many microseconds after each job, so that
+     // it falls behind and the job ring and the copy log fill: the checks then reach their full paths
+     if (banana2d) banana_->SetTestDelay((u32)cfg_.num("render.2d_test_delay", 0));

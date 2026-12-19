@@ -249,6 +249,17 @@ handhelds themselves.
   pacer's 2x/3x/4x; Max follows what the CPU manages). Settings > Nintendo DS > BananaDS > Fast-forward sound Off
   (`kms.ff_sound = off`), or `kms.ff_mute = on` in bananads.conf, silences fast-forward as before (and that
   silence still drops its queued samples on the way back, #159).
+- **Speed at 3x/4x resolution** (`kms.ff_render`, `kms.autoskip`, `kms.ff_draw` in bananads.conf): in fast-forward
+  the emulator's thread never waits for the render threads (`kms.ff_render = idle`; `wait` is the rule before
+  0.8.0.5), and while the emulator can't keep up with the speed asked for one frame is drawn every four refreshes
+  (`kms.ff_draw = 4`; `refresh`, one a refresh whatever happens, is the rule before; a game that reaches its speed
+  with a frame a refresh keeps that). At 4x in Pokémon White fast-forward runs at 55 emulated frames a second over
+  three minutes before, 125 with a frame a refresh now (the render threads' work is heat, and the SoC's 70 °C trip
+  is what ends a long fast-forward) and 143 with the frames spaced, 125-138 in the first half minute. At normal
+  speed a frame the render threads can't finish before the next one is emulated without being drawn
+  (`kms.autoskip = on`; `off` is the rule before): the game keeps its speed, 60 frames a second where it ran at 53
+  (41 once the SoC is warm), and the panels show fewer, evenly spread frames, about 25-30. The emulation is the
+  same in every case: the sound is byte for byte what it is with the settings off.
 - **Clocks**: its own governor: under `banana-perf superdrastic`'s `performance` governor it lowers
   `scaling_max_freq` a step at a time while the game keeps the DS's pace, steps up as soon as it falls a frame
   behind (and keeps off that clock for a while, remembered per game in `/data/bananads/cpugov`), and puts it back on

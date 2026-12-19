@@ -1,0 +1,568 @@
+From abee17173033c350289a744be9e2c158611f79af Mon Sep 17 00:00:00 2001
+From: BananaDS <bananads@localhost>
+Date: Sat, 19 Dec 2026 16:00:00 +0000
+Subject: [PATCH 18/28] Fast-forward: the emulator's thread waits for nothing
+ while the render threads draw (kms.ff_render=idle); prof.lr, prof.thread by
+ name, kms.frame_times, kms.ff_auto
+
+At render.scale 4 a drawn frame's raster takes 20-30 ms on the render threads; in fast-forward only every
+second frame was drawn, and the frame in between waited at its end for the drawn frame before it (render.2d_lazy's
+one frame of slack, paid at Start3DRendering's and SwapBuffers' fences), so the emulator's thread idled half the
+time while Gengis's threads were half idle too: 57 emulated frames a second with the four cores 289% busy.
+kms.ff_render=idle: a frame fast-forward would draw is drawn only while the 2D thread has nothing left to draw
+(the next one as soon as it has), and a frame that isn't drawn waits for nothing: 95-109 emulated frames a second
+there, the four cores 235% busy. The frame shown is still drawn from memory as it was at its own lines' time.
+
+prof.lr (aarch64): every sample keeps the return address too, and the report says who called its top symbols;
+prof.thread names a thread (bananads-2d, bds-gengis...) to sample instead of the emulator's; kms.frame_times
+logs where a frame's wall time went; kms.ff_auto turns fast-forward on at a given frame, for scripted runs.
+---
+ bananads/docs/SETTINGS.md     |   6 +-
+ bananads/gpu2d/GPU_Banana.cpp |  20 +++++-
+ bananads/gpu2d/GPU_Banana.h   |  13 ++++
+ bananads/src/emu.cpp          |  27 +++++++-
+ bananads/src/emu.h            |   8 +++
+ bananads/src/frontend_kms.cpp |  88 +++++++++++++++++++++++++-
+ bananads/src/prof.cpp         | 112 +++++++++++++++++++++++++++++++++-
+ 7 files changed, 265 insertions(+), 9 deletions(-)
+
+diff --git a/bananads/docs/SETTINGS.md b/bananads/docs/SETTINGS.md
+index d9ea3dc..80bde92 100644
+--- a/bananads/docs/SETTINGS.md
++++ b/bananads/docs/SETTINGS.md
+@@ -165,6 +165,9 @@ key can also come from the environment as `BANANADS_<KEY>` (dots become undersco
+ | `kms.rt` | `on` | the presenter (the thread that commits the frames) at `SCHED_FIFO` 5, below the sound thread, as SuperDrastic's: a late wake-up finds the last flip still pending and the frame waits a refresh |
+ | `kms.stats` | `0` | every this many frames shown, log the rate of new frames on the panels, the frames emulated per second, the refreshes that showed no new frame and the frames dropped |
+ | `kms.ff_draw` | `refresh` | which frames fast-forward draws (src/ffdraw.h). `refresh`: only the frame about to be shown, at most one a refresh; `half`: one every two refreshes; `every`: every frame, as before. The frames in between are emulated with their 2D lines and their 3D picture left alone: the 2D thread has nothing to do, Gengis starts no frame, and the next drawn frame brings both up to date from memory as it is then, so what is shown is the frame that is shown, only drawn less often. A frame is always drawn when something reads its picture back: the first one, a savestate, the in-game menu, a change of the output format, and while the game has a display capture running or armed; a savestate's picture is the last frame drawn, which may be a refresh old. Needs the Banana 2D engine and Gengis (with another renderer every frame is drawn, with a log line). The emulation, the sound and the saves are the same either way |
++| `kms.frame_times` | `0` | `N`: every `N` emulated frames a log line with where the wall time of the frames went (mean and max ms), drawn and undrawn (fast-forward's) frames apart: before `run_frame`, `run_frame` itself, after it (the 2D fence, the publish) and the pacer's wait. Measures only |
++| `kms.ff_auto` | (none) | a measurement aid, for a run started from a script: `<on>` or `<on>:<off>` (emulated frames from the start): fast-forward turns itself on, at `kms.ff_speed`'s speed, when the emulator's thread reaches the first frame, and off at the second, as R2 or F + X would (a log line says so). Unset: nothing |
++| `kms.ff_render` | `idle` | (fast-forward with `kms.ff_draw`) `wait`, as before: every frame's end waits for the drawing of the frame before, so the emulator never runs more than a frame ahead of the render threads; at 4x, where the drawn frame before is still being rasterized then, the emulator's thread sat out every frame in between (Pokémon White at 4x: 57 emulated/s with the four cores 289% busy). `idle`: a frame fast-forward would draw is drawn only while the 2D thread has nothing left to draw, and a frame that isn't drawn waits for nothing: the emulator's thread runs at its own pace and the render threads follow it. Fewer frames shown (one each time the last one's 3D is done: about 35 a second there, where the panels refresh 60 times), as many emulated as the emulator can run. A frame that has to be drawn whatever (a savestate's, the menu's, a display capture's) waits for the frames before it. The frame shown is still drawn from memory as it was at its own lines' time, as with every `kms.ff_draw` mode. No effect without fast-forward |
+ | `kms.rgb565` | `auto` | (2026-11-01: `auto` = render.scale 3 and 4, also with `kms.grid_cpu`'s grid at 4x (NEON grid writers to RGB565, its colours to 5/6/5 bits); `on` adds 2x, where it measured neutral; all checked exact by render.2d_verify and the self-test) at render.scale 4, with the frames drawn straight into the scanout buffers (the Banana 2D engine, the plane scaling), no shader on and no run-ahead: the frames are RGB565 (16-bit) scanout buffers instead of XRGB8888, half the bytes for the 2D thread to write and the display to read (4x is memory-bandwidth bound). The 4x NEON writers pack the 6-bit channels directly (red/blue truncated to 5 bits, green whole): every 2D pixel keeps its DS colour exactly (the DS's 2D red/blue are 5-bit); only the 3D layer's and master brightness's odd red/blue levels lose their lowest bit (-4/255). Checked when it turns on (log `[2d] kms.rgb565: the RGB565 writers agree ...`, else 32-bit) and, with `render.2d_verify`, on every line (`[2d-verify] rgb565`). A shader chosen in the menu switches the frames back to 32-bit between frames (and to RGB565 again at None). Screenshots, the menu's picture, save-state pictures and the overlay convert. `auto` and `on`: the same; `off`: 32-bit always. Emulation (the sound tap) unchanged |
+ | `kms.shader_fast` | `on` | with `kms.shader=ds-grid-2x` on a 4x panel (the RG DS Plus's 1024x768): a built-in faster twin of the shader (src/shader.c: no per-pixel scale/letterbox/cell arithmetic, GL_NEAREST fetch, constants folded) draws instead, but only after a self-test at the first frame drew a test picture (every 8-bit level of every channel at every cell position) through the file's shader and the twin and compared the read-back byte for byte; the log says which twin passed, or that none did (then the file's shader draws). `off`: the file's shader always |
+ | `kms.shader_clear` | `on` | with a shader: clear each panel's output buffer before the shader's quad, so the GPU (tile-based) doesn't read the buffer's old contents back first. Same picture (the quad covers every pixel, no blending) |
+@@ -206,8 +209,9 @@ key can also come from the environment as `BANANADS_<KEY>` (dots become undersco
+ | `prof.out` | the log | the report's file |
+ | `prof.syms` | the binary itself | the file to take function names from: the unstripped build of this same binary (Buildroot strips the one on the device; the report warns when the file is another build's). Without names the report gives `bananads+0x<offset>` |
+ | `prof.raw` | none | also every sampled address with its count and the modules' ranges, to resolve offline (`addr2line -f -C -e <unstripped binary> <address>`) |
++| `prof.lr` | `off` | (aarch64) with `prof.hz`: every sample also keeps the interrupted function's return address (x30), and the report lists, for its top 25 symbols, who called them: for a function that calls nothing itself (a libc routine such as memcpy or a lock wait, a JIT exit stub) that names its caller. The emulation doesn't see it |
+ | `prof.top`, `prof.samples` | `40`, `262144` | the functions listed; the samples kept (8 bytes each, allocated when sampling starts; later ones are counted as dropped) |
+-| `prof.thread` | `emu` | `present`: `prof.hz` samples the KMS presenter (the main thread: commits, the shader pass, input) instead of the emulator's thread; the report's CPU-time figures stay the emulator's thread's, the shares are the presenter's |
++| `prof.thread` | `emu` | `present`: `prof.hz` samples the KMS presenter (the main thread: commits, the shader pass, input) instead of the emulator's thread; the report's CPU-time figures stay the emulator's thread's, the shares are the presenter's or a thread's name as `top -H` shows it (`bananads-2d`, `bds-gengis`, `bds-audio`, `bds-commit`): that thread's samples, the same way (2026-12-19) |
+ 
+ ## The handheld's buttons (`frontend=kms`)
+ 
+diff --git a/bananads/gpu2d/GPU_Banana.cpp b/bananads/gpu2d/GPU_Banana.cpp
+index 6e0acc6..1f0c4a5 100644
+--- a/bananads/gpu2d/GPU_Banana.cpp
++++ b/bananads/gpu2d/GPU_Banana.cpp
+@@ -2129,12 +2129,22 @@ void BananaRenderer::WaitFence(u32 fence) const
+     WaitForWorker([&] { return (s32)(TailP->load(std::memory_order_acquire) - fence) >= 0; });
+ }
+ 
++void BananaRenderer::WaitRender()
++{
++    if (!Thread2D) return;
++    FlushPending();
++    if (LocalHead != Kicked) Kick();
++    WaitFence(LocalHead);
++}
++
+ // the next frame's 3D: Gengis draws it into the rows the frame before last showed (render.3d_share), which that
+ // frame's jobs may still read with render.2d_lazy
+ void BananaRenderer::Start3DRendering()
+ {
+     FlushPending();
+-    if (LazyFrames)
++    // (kms.ff_render=idle: not waited for here. In fast-forward Gengis starts nothing at this line: the frame's 3D is
++    // started by its first row's request, and the frontend lets a frame be drawn only once the 2D thread is idle)
++    if (LazyFrames && !LazyIdle)
+         WaitFence(FenceCur);
+     SoftRenderer::Start3DRendering();
+ }
+@@ -2158,7 +2168,13 @@ void BananaRenderer::SwapBuffers()
+             Kick();
+         FencePrev = FenceCur;
+         FenceCur = LocalHead;
+-        WaitFence(FencePrev);
++        if (DrawFrame) IdleFence = LocalHead;
++        // (kms.ff_render=idle: a frame that drew nothing waits for nothing. The drawn frame before it may still be
++        // being drawn then: the frontend draws the next frame only once the 2D thread has finished it. It still hands
++        // over its sprite-line job for the next drawn frame's first line, so this is asked of DrawFrame, not of the
++        // fences differing. A frame that is drawn waits here for the frame before, as before)
++        if (!(LazyIdle && !DrawFrame))
++            WaitFence(FencePrev);
+     }
+     else
+     {
+diff --git a/bananads/gpu2d/GPU_Banana.h b/bananads/gpu2d/GPU_Banana.h
+index fed12a3..a273e5c 100644
+--- a/bananads/gpu2d/GPU_Banana.h
++++ b/bananads/gpu2d/GPU_Banana.h
+@@ -81,6 +81,17 @@ public:
+     void SetKickBatch(u32 jobs) { KickBatch = jobs < 1 ? 1 : jobs > NumJobs ? NumJobs : jobs; }
+     bool FrameFence(u32& fence) const { fence = FenceCur; return LazyFrames && Thread2D; }
+     void WaitFence(u32 fence) const;  // any thread: until the 2D thread has drawn the jobs before `fence`
++    // kms.ff_render=idle (fast-forward with kms.ff_draw): a frame that drew nothing waits for nothing at its end.
++    // Before, it waited there for the frame before's jobs (render.2d_lazy's one frame of slack), and at 4x in
++    // fast-forward the drawn frame before it is still being rasterized then: the emulator's thread sat out every
++    // second frame. The frontend draws a frame only when the 2D thread has nothing left (RenderIdle), which keeps
++    // the rule where it matters: a drawn frame's first line asks for its 3D rows while its own frame runs. A frame
++    // that is drawn still waits at its end for the frame before, as before
++    void SetLazyIdle(bool on) { LazyIdle = on; }
++    // (idle: the last drawn frame's jobs are all drawn. The sprite-line job each undrawn frame still hands over, for
++    // the next drawn frame's first line, may sit in the ring: it reads no 3D rows and is drawn before that frame's jobs)
++    bool RenderIdle() const { return !Thread2D || (s32)(TailP->load(std::memory_order_acquire) - IdleFence) >= 0; }
++    void WaitRender();   // until the 2D thread has drawn every job handed to it so far
+ 
+     // render.2d_ring=split: the counters the two threads write each job on cache lines of their own (Head on one,
+     // Tail and LogRead on another: shared, they sit on one line with Kicked and the mutex, and each job moves that
+@@ -302,8 +313,10 @@ private:
+     ProducerLine PLine;
+     ConsumerLine CLine;
+     bool LazyFrames = false;
++    bool LazyIdle = false;   // kms.ff_render=idle: a frame that drew nothing doesn't wait at its end
+     bool DrawFrame = true;   // kms.ff_draw: this frame's lines and sprites are drawn
+     u32 FenceCur = 0, FencePrev = 0;  // Head at the last two frames' ends (render.2d_lazy)
++    u32 IdleFence = 0;        // Head at the last drawn frame's end (kms.ff_render=idle's RenderIdle)
+     u32 Kicked = 0;             // Head at the last wakeup
+     std::mutex M;
+     std::condition_variable Wake;
+diff --git a/bananads/src/emu.cpp b/bananads/src/emu.cpp
+index 32e0e64..1e6f67c 100644
+--- a/bananads/src/emu.cpp
++++ b/bananads/src/emu.cpp
+@@ -1566,10 +1566,35 @@ bool Emu::set_lazy_3d(bool on) {
+ #endif
+ }
+ 
++bool Emu::set_lazy_idle(bool on) {
++#if defined(BANANADS_2D)
++    if (!banana_) return false;
++    banana_->SetLazyIdle(on);
++    return true;
++#else
++    (void)on;
++    return false;
++#endif
++}
++
++bool Emu::render_idle() const {
++#ifdef BANANADS_2D
++    return banana_ && banana_->RenderIdle();
++#else
++    return true;
++#endif
++}
++
++void Emu::wait_render() {
++#ifdef BANANADS_2D
++    if (banana_) banana_->WaitRender();
++#endif
++}
++
+ bool Emu::capture_pending() const {
+     // (CaptureEnable is set from CaptureCnt's bit 31 at VCount 0 and cleared at 192: the bit covers a frame that
+     // is about to start capturing)
+-    return nds_ && (nds_->GPU.CaptureEnable || (nds_->GPU.CaptureCnt & (1u << 31)));
++    return nds_ && (nds_->GPU.CaptureEnable || (nds_->GPU.CaptureCnt & (1u << 31u)));
+ }
+ 
+ bool Emu::frame_fence(uint32_t& fence) const {
+diff --git a/bananads/src/emu.h b/bananads/src/emu.h
+index ed85e38..30f9274 100644
+--- a/bananads/src/emu.h
++++ b/bananads/src/emu.h
+@@ -86,6 +86,14 @@ public:
+     // renderer can't (melonDS's own 2D renderer draws every frame). Between frames, emulator's thread
+     bool set_draw_frame(bool on);
+     bool set_lazy_3d(bool on);
++    // kms.ff_render=idle (fast-forward with kms.ff_draw): set_lazy_idle(true) and a frame that draws nothing waits for
++    // nothing at its end; the frontend then draws a frame only while render_idle() (the 2D thread has nothing left:
++    // its first line would ask for the 3D rows during its own frame, as it must), and waits with wait_render()
++    // before a frame that has to be drawn whatever the render threads are doing (a savestate's, a display
++    // capture's). Between frames, emulator's thread
++    bool set_lazy_idle(bool on);
++    bool render_idle() const;
++    void wait_render();
+     // a display capture is running or armed: the game reads the frame's lines back into its VRAM, so every frame
+     // has to be drawn
+     bool capture_pending() const;
+diff --git a/bananads/src/frontend_kms.cpp b/bananads/src/frontend_kms.cpp
+index cc4b39a..5575209 100644
+--- a/bananads/src/frontend_kms.cpp
++++ b/bananads/src/frontend_kms.cpp
+@@ -2046,6 +2046,19 @@ int run_kms(Emu& emu, const Config& cfg) {
+             ff_lazy_3d ? "" : " (the 3D picture of every frame is still drawn: not Gengis)");
+     } else if (ff_draw_mode != FfDraw::Every)
+         Log(LogLevel::Info, "[kms] ff_draw: not with this renderer: every frame is drawn\n");
++    // kms.ff_render (fast-forward with kms.ff_draw): `wait`, as before: every frame's end waits for the drawing of
++    // the frame before, so the emulator never runs more than a frame ahead of the render threads, and at 4x, where
++    // the drawn frame before is still being rasterized then, the emulator's thread sits out every frame in between.
++    // `idle` (the default): a frame fast-forward would draw is drawn only while the 2D thread has nothing left to
++    // draw (Emu::render_idle; the frontend draws the next one as soon as it has), and a frame that isn't drawn
++    // waits for nothing, so the emulator's thread runs at its own pace and the render threads follow it: fewer
++    // frames shown (one each time the 3D of the last is done), as many emulated as the emulator can run. A frame
++    // that has to be drawn whatever (a savestate's, the menu's, a display capture's) waits for the frames before it
++    // (Emu::wait_render), so its first line still asks for its own 3D rows during its own frame
++    const bool ff_idle = ff_draw_can && cfg.str("kms.ff_render", "idle") == "idle";
++    if (ff_draw_can)
++        Log(LogLevel::Info, "[kms] ff_render: %s\n", ff_idle ? "a frame is drawn while the 2D thread is idle; the others wait for nothing" :
++                                                              "every frame's end waits for the frame before's drawing");
+     if (lowlat) {
+         dp.lowlat = true;
+         if (long m = cfg.num("kms.lowlat_margin_us", 0); m > 0) dp.margin_us = dp.margin_base = (double)m;
+@@ -2313,6 +2326,36 @@ int run_kms(Emu& emu, const Config& cfg) {
+         if (pace_display) emu.set_audio_rate(48000.0 * dp.period_us * 1000.0 / 16715180.0);
+         Pacer pace(feed, period);
+         int touched = -1, ff = 0;
++        // kms.frame_times=N: a log line every N frames with where a frame's wall time went (ms, mean and max), drawn and
++        // undrawn frames apart: before run_frame, run_frame itself, after it (the fence, the publish) and the pacer's wait
++        const long ft_every = cfg.num("kms.frame_times", 0);
++        double ft_sum[2][4] = {};
++        long ft_n[2] = {};
++        long long ft_max[2][4] = {};
++        long ft_t0 = 0, ft_t1 = 0, ft_t2 = 0, ft_t3 = 0, ft_t4 = 0;
++        auto ft_note = [&](int kind) {
++            if (!ft_every || !ft_t0) return;
++            const long long t[4] = {ft_t1 - ft_t0, ft_t2 - ft_t1, ft_t3 - ft_t2, ft_t4 - ft_t3};
++            for (int i = 0; i < 4; i++) {
++                ft_sum[kind][i] += (double)t[i] / 1000.0;
++                ft_max[kind][i] = std::max(ft_max[kind][i], t[i]);
++            }
++            ft_n[kind]++;
++            ft_t0 = 0;
++        };
++        auto ft_line = [&] {
++            for (int k = 0; k < 2; k++)
++                if (ft_n[k]) {
++                    auto m = [&](int i) { return ft_sum[k][i] / ft_n[k]; };
++                    auto x = [&](int i) { return (double)ft_max[k][i] / 1000.0; };
++                    Log(LogLevel::Info, "[kms] frame times (%s frames, %ld): before run_frame %.2f (max %.1f), run_frame %.2f (max %.1f), "
++                                      "after %.2f (max %.1f), the pacer %.2f (max %.1f) ms\n",
++                        k ? "undrawn" : "drawn", ft_n[k], m(0), x(0), m(1), x(1), m(2), x(2), m(3), x(3));
++                }
++            memset(ft_sum, 0, sizeof ft_sum);
++            memset(ft_max, 0, sizeof ft_max);
++            ft_n[0] = ft_n[1] = 0;
++        };
+         long long ff_last_draw = 0;  // kms.ff_draw: when the last frame was drawn (0: none yet)
+         bool ff_force = false;       // ...and that the next one must be drawn (a savestate, a format change, the menu)
+         long long ff_frame_us = 0;  // kms.ff_sound: the last frame's start while fast-forwarding
+@@ -2326,6 +2369,19 @@ int run_kms(Emu& emu, const Config& cfg) {
+         // kms.ff_sound (on): fast-forward plays the game's sound, sped up at its own pitch. kms.ff_mute (old, off)
+         // still silences it where a bananads.conf sets it
+         const bool ff_mute = cfg.flag("kms.ff_mute", !cfg.flag("kms.ff_sound", true));
++        // kms.ff_auto (a measurement aid, for a run started from a script): "<on>" or "<on>:<off>", emulated frames
++        // from the start: fast-forward turns itself on, at kms.ff_speed's speed, when the emulator's thread reaches
++        // the first frame, and off at the second, as R2 or F + X would. Unset (the default): nothing
++        long ff_auto_on = -1, ff_auto_off = -1;
++        {
++            const std::string a = cfg.str("kms.ff_auto", "");
++            if (!a.empty()) {
++                ff_auto_on = atol(a.c_str());
++                if (const size_t c = a.find(':'); c != std::string::npos) ff_auto_off = atol(a.c_str() + c + 1);
++                Log(LogLevel::Info, "[kms] ff_auto: fast-forward on at frame %ld%s%ld\n", ff_auto_on,
++                    ff_auto_off >= 0 ? ", off at " : ", staying on", ff_auto_off);
++            }
++        }
+         // kms.lowlat: the deadline the next frame aims at (0: none yet), and kms.lowlat_pad_us on top of the frames'
+         // measured times (decaying maxima, Display::emu_us and pres_us)
+         long long aim = 0;
+@@ -2351,6 +2407,7 @@ int run_kms(Emu& emu, const Config& cfg) {
+         bool grid_now = false;   // kms.grid_cpu: the 2D engine draws the grid into the frames
+         bool asked16 = false, on16 = false;   // kms.rgb565: asked of the 2D engine, and in effect
+         while (run.load(std::memory_order_relaxed) && !g_quit && !emu.stopped()) {
++            ft_t0 = ft_every ? now_us() : 0;  // (kms.frame_times)
+             if (pause_req.load(std::memory_order_acquire)) {  // the menu: at a frame's end, until it closes
+                 std::unique_lock<std::mutex> l(pm);
+                 paused = true;
+@@ -2383,11 +2440,20 @@ int run_kms(Emu& emu, const Config& cfg) {
+                     bmenu_popup("Couldn't load", l2, 2500);
+                 }
+             }
++            if (ff_auto_on >= 0 && emu_frames >= ff_auto_on) {  // (kms.ff_auto: as the hotkey would)
++                ff_auto_on = -1;
++                g_ff = g_opts.ff_speed;
++            }
++            if (ff_auto_off >= 0 && emu_frames >= ff_auto_off) {
++                ff_auto_off = -1;
++                g_ff = 0;
++            }
+             if (const int f = g_ff.load(std::memory_order_relaxed); f != ff) {
+                 ff = f;
+                 ff_frame_us = 0, ff_ema = 0.0;
+                 pace.set_speed(ff ? ff : 1);  // (Max: 99 times as often, i.e. no wait at all in practice)
+                 if (ff_lazy_3d) emu.set_lazy_3d(ff != 0);  // (kms.ff_draw: 3D frames start when a line asks for them)
++                if (ff_idle) emu.set_lazy_idle(ff != 0);   // (kms.ff_render=idle: a frame that draws nothing waits for nothing)
+ #ifdef BANANADS_ALSA
+                 // (muted first when fast-forward starts: the sound thread never sees the speed on before the mute)
+                 if (ff) {
+@@ -2466,20 +2532,33 @@ int run_kms(Emu& emu, const Config& cfg) {
+             // kms.ff_draw: fast-forward draws only the frame that is about to be shown (src/ffdraw.h). A frame is
+             // always drawn when something reads its picture back: the first one, a savestate, the menu, a format
+             // change, and while the game has a display capture running or armed
+-            const bool draw = !ff_draw_can || ff_draw_frame(ff_draw_mode, ff != 0, t_start, ff_last_draw, ff_draw_us,
+-                                                          ff_force, emu.capture_pending());
++            bool draw = !ff_draw_can || ff_draw_frame(ff_draw_mode, ff != 0, t_start, ff_last_draw, ff_draw_us,
++                                                     ff_force, emu.capture_pending());
++            if (draw && ff && ff_idle) {
++                // (kms.ff_render=idle: drawn while the 2D thread has nothing left, else emulated without drawing below;
++                // a frame that has to be drawn whatever waits for the frames before it, as every frame's end used to)
++                if (ff_force || emu.capture_pending())
++                    emu.wait_render();
++                else
++                    draw = emu.render_idle();
++            }
+             if (!draw) {
+                 // emulated with its 2D lines and its 3D picture left alone, and nothing published: the panels keep
+                 // the last drawn frame until the next one. The sound, the saves, the achievements and the
+                 // companion see the frame as they always do
+                 emu.set_draw_frame(false);
+                 emu_frames++;
++                ft_t1 = ft_every ? now_us() : 0;
+                 emu.run_frame();
++                ft_t2 = ft_every ? now_us() : 0;
+                 emu.set_draw_frame(true);
+                 ra_frame();
+                 companion_frame((uint64_t)emu_frames);
+                 dp.undrawn++;
++                ft_t3 = ft_every ? now_us() : 0;
+                 pace.wait();
++                ft_t4 = now_us(), ft_note(1);
++                if (ft_every && emu_frames % ft_every == 0) ft_line();
+                 continue;
+             }
+             ff_last_draw = t_start;
+@@ -2505,7 +2584,9 @@ int run_kms(Emu& emu, const Config& cfg) {
+                 else emu.draw_into(dp.map(0, s), dp.map(1, s));
+             }
+             if (!emu_frames++) start_mark("first frame: start");
++            ft_t1 = ft_every ? now_us() : 0;
+             emu.run_frame();
++            ft_t2 = ft_every ? now_us() : 0;
+             if (ra_n && emu_frames > 60) {   // (not the load's first frames; a stall isn't a frame's cost)
+                 const double w = (now_us() - t_start) / 1000.0;
+                 if (w < dp.period_us * 0.003) ra_plain = std::max(w, ra_plain * 0.995);
+@@ -2621,7 +2702,10 @@ int run_kms(Emu& emu, const Config& cfg) {
+                     }
+                 }
+             }
++            ft_t3 = ft_every ? now_us() : 0;
+             if (!aimed) pace.wait();  // (and the governor's signal: the frames it fell behind)
++            ft_t4 = now_us(), ft_note(0);
++            if (ft_every && emu_frames % ft_every == 0) ft_line();
+         }
+         if (pl_moves) Log(LogLevel::Info, "[kms] pace phase: the frames' schedule moved %ld times\n", pl_moves);
+         run = false;
+diff --git a/bananads/src/prof.cpp b/bananads/src/prof.cpp
+index 2a49675..6bcfcb8 100644
+--- a/bananads/src/prof.cpp
++++ b/bananads/src/prof.cpp
+@@ -3,6 +3,7 @@
+ //   prof.source   auto (task-clock, else timer), task-clock (a perf event: any rate), cycles (the cycle counter, per
+ //                 1e9 cycles), timer (a POSIX CPU-time timer: checked at the kernel's tick, so at most CONFIG_HZ)
+ //   prof.from     the first frame sampled (e.g. headless.measure_from's); prof.frames: how many (0: to the end)
++//   prof.lr       (aarch64) also the return address of each sample: the report says who called the top symbols
+ //   prof.out      the report's file (default: the log); prof.raw: every sampled address with its count and the
+ //                 modules' ranges, for resolving offline (addr2line -f -C -e <unstripped binary>)
+ //   prof.syms     the binary to read function symbols from (default /proc/self/exe): the unstripped build of this
+@@ -32,6 +33,7 @@
+ #if defined(__linux__) && (defined(__aarch64__) || defined(__x86_64__))
+ #define BANANADS_PROF 1
+ #include <cxxabi.h>
++#include <dirent.h>
+ #include <dlfcn.h>
+ #include <elf.h>
+ #include <linux/perf_event.h>
+@@ -71,6 +73,10 @@ namespace {
+ 
+ // The samples: written by the handler on the emulator's thread only, read once the timer is gone.
+ uintptr_t* g_pcs = nullptr;
++// prof.lr (aarch64): the interrupted function's return address (x30) beside every sample: for a function that calls
++// nothing (memcpy, the lock waits, a JIT stub) it names the caller
++uintptr_t* g_lrs = nullptr;
++std::atomic<bool> g_lr{false};
+ uint32_t g_cap = 0;
+ std::atomic<uint32_t> g_n{0};
+ std::atomic<uint64_t> g_dropped{0}, g_overruns{0};
+@@ -89,6 +95,9 @@ void on_sigprof(int, siginfo_t* si, void* ucv) {
+     const uint32_t i = g_n.load(std::memory_order_relaxed);
+     if (i < g_cap) {
+         g_pcs[i] = pc;
++#if defined(__aarch64__)
++        if (g_lr.load(std::memory_order_relaxed)) g_lrs[i] = (uintptr_t)uc->uc_mcontext.regs[30];
++#endif
+         g_n.store(i + 1, std::memory_order_release);
+     } else {
+         g_dropped.fetch_add(1, std::memory_order_relaxed);
+@@ -102,6 +111,31 @@ double now_s(clockid_t c) {
+     return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+ }
+ 
++// the tid of this process's first thread whose name (comm) is `name`, 0: none
++long tid_by_name(const std::string& name) {
++    long found = 0;
++    if (DIR* d = opendir("/proc/self/task")) {
++        while (dirent* e = readdir(d)) {
++            if (e->d_name[0] == '.') continue;
++            char p[96], comm[20] = {};
++            snprintf(p, sizeof(p), "/proc/self/task/%s/comm", e->d_name);
++            if (FILE* f = fopen(p, "r")) {
++                if (fgets(comm, sizeof(comm), f)) {
++                    for (char* c = comm; *c; c++)
++                        if (*c == '\n') *c = 0;
++                }
++                fclose(f);
++            }
++            if (name == comm) {
++                found = atol(e->d_name);
++                break;
++            }
++        }
++        closedir(d);
++    }
++    return found;
++}
++
+ struct Sym {
+     uint64_t addr, size;
+     const char* name;  // into the mapped file's string table
+@@ -327,7 +361,8 @@ public:
+     explicit ProfilerImpl(const Config& cfg)
+         : hz_(cfg.num("prof.hz", 0)), from_(cfg.num("prof.from", 0)), frames_(cfg.num("prof.frames", 0)),
+           top_(cfg.num("prof.top", 40)), cap_(cfg.num("prof.samples", 262144)), out_(cfg.str("prof.out", "")),
+-          raw_(cfg.str("prof.raw", "")), syms_(cfg.str("prof.syms", "")), pmu_on_(cfg.flag("prof.pmu", true)) {
++          raw_(cfg.str("prof.raw", "")), syms_(cfg.str("prof.syms", "")), pmu_on_(cfg.flag("prof.pmu", true)),
++          lr_on_(cfg.flag("prof.lr", false)), thread_(cfg.str("prof.thread", "emu")) {
+         source_ = cfg.str("prof.source", "auto");
+     }
+     ~ProfilerImpl() override { finish(); }
+@@ -363,6 +398,14 @@ private:
+         g_pcs = static_cast<uintptr_t*>(calloc(g_cap, sizeof(uintptr_t)));  // touched now, not in the handler
+         if (!g_pcs) return;
+         memset(g_pcs, 0, (size_t)g_cap * sizeof(uintptr_t));
++        g_lr = false;
++#if defined(__aarch64__)
++        if (lr_on_) {
++            g_lrs = static_cast<uintptr_t*>(calloc(g_cap, sizeof(uintptr_t)));
++            if (g_lrs) memset(g_lrs, 0, (size_t)g_cap * sizeof(uintptr_t));
++            g_lr = g_lrs != nullptr;
++        }
++#endif
+         g_n = 0;
+         g_dropped = 0;
+         g_overruns = 0;
+@@ -373,6 +416,18 @@ private:
+         sigaction(SIGPROF, &sa, nullptr);
+         tid_ = (long)syscall(SYS_gettid);
+         if (const long t = g_target_tid.load()) tid_ = t;
++        // prof.thread=<a thread's name> (bananads-2d, bds-gengis, bds-audio, bds-commit: as top -H and /proc name
++        // them): that thread is sampled instead. Its share is of its own CPU time; the frame's figures stay the
++        // emulator's thread's
++        if (!thread_.empty() && thread_ != "emu" && thread_ != "present") {
++            if (const long t = tid_by_name(thread_)) {
++                tid_ = t;
++                named_ = true;
++            } else {
++                Log(LogLevel::Warn, "[prof] prof.thread=%s: no thread of that name yet: the emulator's thread is sampled\n",
++                    thread_.c_str());
++            }
++        }
+         cpu0_ = cpu_last_ = now_s(CLOCK_THREAD_CPUTIME_ID);
+         wall0_ = wall_last_ = now_s(CLOCK_MONOTONIC);
+         first_frame_ = last_frame_ = n;
+@@ -499,6 +554,7 @@ private:
+         std::unordered_map<std::string, Count> by_sym;
+         std::map<std::string, uint64_t> by_mod, by_scope, by_jit;
+         std::unordered_map<uintptr_t, uint64_t> by_pc;
++        std::unordered_map<uintptr_t, std::string> pc_name;  // prof.lr: a sample's address as named below
+         uint64_t jit = 0;
+         std::vector<std::pair<uintptr_t, uint32_t>> sorted;
+         sorted.reserve(n);
+@@ -538,6 +594,7 @@ private:
+                     name = b;
+                 }
+             }
++            pc_name[pc] = name;
+             Count& c = by_sym[name];
+             c.n += cnt;
+             c.mod = mod;
+@@ -553,8 +610,9 @@ private:
+             r += line;
+         };
+         auto pct = [&](uint64_t c) { return n ? 100.0 * (double)c / (double)n : 0.0; };
+-        add("# BananaDS prof: the emulator's thread (tid %ld), prof.hz=%ld, frames %ld-%ld, from %s\n", tid_, hz_,
+-            first_frame_, last_frame_, used_.c_str());
++        add("# BananaDS prof: %s thread (tid %ld), prof.hz=%ld, frames %ld-%ld, from %s%s\n", named_ ? thread_.c_str() : "the emulator's",
++            tid_, hz_, first_frame_, last_frame_, used_.c_str(),
++            named_ ? "; the CPU time and the frames are the emulator's thread's, the samples this thread's" : "");
+         add("# %u samples (%.0f a second of its CPU time; %" PRIu64 " dropped, %" PRIu64
+             " timer overruns); %.2f s CPU in %.2f s (%.0f%% busy), %.1f fps\n",
+             n, cpu > 0 ? n / cpu : 0.0, g_dropped.load(), g_overruns.load(), cpu, wall,
+@@ -615,6 +673,48 @@ private:
+                     by_sym[v[i].first].mod.c_str(), v[i].first.c_str());
+             }
+         }
++        if (g_lr.load(std::memory_order_relaxed)) {
++            // prof.lr: of the top symbols, who called them (the return address x30 names the caller of a function
++            // that calls nothing itself: a libc routine, a lock wait, a JIT stub)
++            auto where = [&](uintptr_t a) {
++                const Module* m = nullptr;
++                for (const Module& mm : mods)
++                    if (a >= mm.lo && a < mm.hi) { m = &mm; break; }
++                if (!m) {
++                    auto it = jitmap.upper_bound(a);
++                    if (it != jitmap.begin() && a < std::prev(it)->first + std::prev(it)->second.first)
++                        return std::prev(it)->second.second;
++                    return std::string("[JIT code]");
++                }
++                if (m->main) {
++                    if (const Sym* s = elf.find(a - m->bias)) return demangle(s->name);
++                } else {
++                    Dl_info di{};
++                    if (dladdr((void*)a, &di) && di.dli_sname) return demangle(di.dli_sname);
++                }
++                char b[160];
++                snprintf(b, sizeof(b), "%s+0x%" PRIxPTR, m->name.c_str(), a - m->bias);
++                return std::string(b);
++            };
++            std::unordered_map<std::string, std::map<std::string, uint64_t>> callers;
++            for (uint32_t i = 0; i < n; i++) {
++                const auto it = pc_name.find(g_pcs[i]);
++                if (it != pc_name.end()) callers[it->second][where(g_lrs[i])]++;
++            }
++            std::vector<std::pair<std::string, uint64_t>> v;
++            for (const auto& [k, c] : by_sym) v.push_back({k, c.n});
++            std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
++            r += "\n## callers (prof.lr: the return address's symbol) of the top 25 symbols\n";
++            for (size_t i = 0; i < v.size() && i < 25; i++) {
++                std::vector<std::pair<std::string, uint64_t>> w;
++                uint64_t all = 0;
++                for (const auto& [k, c] : callers[v[i].first]) w.push_back({k, c}), all += c;
++                std::sort(w.begin(), w.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
++                add("%6.2f%%  %.200s\n", pct(v[i].second), v[i].first.c_str());
++                for (size_t j = 0; j < w.size() && j < 6; j++)
++                    add("        %5.1f%% of it  %.260s\n", all ? 100.0 * (double)w[j].second / (double)all : 0.0, w[j].first.c_str());
++            }
++        }
+         {
+             std::map<std::string, uint64_t> by_area;
+             for (const auto& [k, c] : by_sym) by_area[area_of(k, c.mod)] += c.n;
+@@ -669,11 +769,17 @@ private:
+         }
+         free(g_pcs);
+         g_pcs = nullptr;
++        g_lr = false;
++        free(g_lrs);
++        g_lrs = nullptr;
+         g_cap = 0;
+         g_taken = false;
+     }
+ 
+     long hz_, from_, frames_, top_, cap_;
++    bool lr_on_;
++    std::string thread_;
++    bool named_ = false;  // prof.thread=<name>: the report's shares are that thread's
+     std::string out_, raw_, syms_;
+     bool pmu_on_;
+     Pmu pmu_;
