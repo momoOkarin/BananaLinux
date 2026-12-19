@@ -31,7 +31,7 @@ for repo in BananaLinux SuperDrastic; do
     c=$(code /repos/$login/$repo)
     if [ "$c" = 200 ]; then echo "   $login/$repo is there"; continue; fi
     [ "$c" = 404 ] || { echo "   $login/$repo: status $c, stopped"; exit 1; }
-    ans=$(api POST /repos/Banalinux/$repo/forks "{\"name\": \"$repo\"}")
+    ans=$(api POST /repos/Bananalinux/$repo/forks "{\"name\": \"$repo\"}")
     echo "   forking Bananalinux/$repo -> $login/$repo: status $(printf '%s\n' "$ans" | tail -n 1)"
     n=0
     while [ $n -lt 30 ] && [ "$(code /repos/$login/$repo)" != 200 ]; do sleep 3; n=$((n + 1)); done

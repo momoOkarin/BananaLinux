@@ -26,7 +26,7 @@
 | `.ref/bds-work`、`.ref/bds-fresh` | 分支 `work`、`verify` | 0.8.0.4 那一轮的独立克隆，有自己的历史；没动 |
 | `E:\bananaos`（固件仓） | `ff-sound` = b545ddf8 | 补丁 0018–0037（重新生成，只有编号从 /33 变成 /37）+ `docs/EMULATORS.md`。**本地提交，未推送**（之前的 fbd10d6b 已推送） |
 | `.ref/BananaLinux-zjz` | `ff-sound-cn` | 补丁 0018–0037 和 EMULATORS.md 已放进去，暂存未提交（出包脚本用它生成 source.patch） |
-| GitHub `momoOkarin`（git 里存的凭证账户） | `BananaLinux`：`ff-sound` b545ddf8、`perf/ff-round`（这一轮的脚本和报告）；`SuperDrastic`：15 个本地分支（`rel` 2878753、`capture` 035b6bc 等） | 12-20 **已推送**。`SuperDrastic` 是新建的普通仓库，不是 fork（GitHub 对它的 fork 请求返回 404）。本地两个仓都加了名为 `fork` 的远端。旧的 `qianjinqiu/BananaLinux` 还在，没动 |
+| GitHub `momoOkarin`（git 里存的凭证账户） | `BananaLinux`：`ff-sound` b545ddf8、`perf/ff-round`（这一轮的脚本和报告）；`SuperDrastic`：15 个本地分支（`rel` 2878753、`capture` 035b6bc 等） | 12-20 **已推送**。两个都是 fork。本地两个仓都加了名为 `fork` 的远端。旧的 `qianjinqiu/BananaLinux` 还在，没动。（第一次我把组织名写成 `Banalinux`，fork 请求全是 404，还建了个普通仓库占位；已删掉占位、按 `Bananalinux` 重新 fork。BananaLinux 的 fork 是你手动做的。） |
 
 ## 3. 没解决的问题
 
