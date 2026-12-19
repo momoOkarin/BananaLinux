@@ -1,0 +1,273 @@
+From f1c4a53ee29e4a962f165ff9b895f5cc9bcd43f1 Mon Sep 17 00:00:00 2001
+From: BananaDS <bananads@localhost>
+Date: Sat, 19 Dec 2026 16:00:00 +0000
+Subject: [PATCH 31/32] Menu: the FPS counter's card is as long as its words,
+ and the game's own rate in whole frames (draft: no issue number yet)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The owner's report on the RG DS Plus: the counter's black bar is too long and covers a lot of the picture. The card
+had a fixed length whatever the numbers (118 at a 640-wide panel for "60.0 FPS", 210 with the fast-forward's mark
+at its far end, 280 with both rates): on the 1024-wide panel a 189-pixel bar, 336 and 448. Now it is the words with
+12 (of a 640-wide panel) before them and after, and the mark after a gap of 14: 137 pixels there for "60.0 FPS",
+251 for "151.9 FPS  >> 3x", and it keeps its length as the digits change (each measured at the font's widest digit).
+The card's top-left corner as the panel got it, with kms.frame_dump: 137 x 54 at 1024x768.
+
+With both rates on the card the game's own is in whole frames, as the emulator's is ("30 FPS  emu 60"): Pokémon
+White's map, a 3D frame every other DS frame, read 29.8 to 30.3 from one two-second reading to the next.
+
+tests/menu_fps_test.c draws the counter into a panel-sized picture at 1024 and 640 wide and measures it.
+---
+ bananads/CMakeLists.txt        |   7 ++
+ bananads/src/menu.c            |  57 ++++++++++---
+ bananads/tests/menu_fps_test.c | 145 +++++++++++++++++++++++++++++++++
+ 3 files changed, 196 insertions(+), 13 deletions(-)
+ create mode 100644 bananads/tests/menu_fps_test.c
+
+diff --git a/bananads/CMakeLists.txt b/bananads/CMakeLists.txt
+index 3580b2b..c84902f 100644
+--- a/bananads/CMakeLists.txt
++++ b/bananads/CMakeLists.txt
+@@ -325,6 +325,13 @@ add_executable(bananads-ratefit-test tests/ratefit_test.cpp)
+ target_include_directories(bananads-ratefit-test PRIVATE src)
+ add_test(NAME ratefit COMMAND bananads-ratefit-test)
+ 
++# The FPS counter's card is as long as its words (tests/menu_fps_test.c).
++add_executable(bananads-menu-fps-test tests/menu_fps_test.c src/menu.c src/lang.c)
++target_include_directories(bananads-menu-fps-test PRIVATE src)
++target_link_libraries(bananads-menu-fps-test PRIVATE pthread m)
++add_test(NAME menu-fps COMMAND bananads-menu-fps-test)
++set_tests_properties(menu-fps PROPERTIES SKIP_RETURN_CODE 77)
++
+ # The companion overlay's presenter against a painter made with bovl.c (tests/compoverlay_test.cpp).
+ add_executable(bananads-compoverlay-test tests/compoverlay_test.cpp src/compoverlay.cpp src/third_party/bcomp/bovl.c)
+ target_include_directories(bananads-compoverlay-test PRIVATE src)
+diff --git a/bananads/src/menu.c b/bananads/src/menu.c
+index 8844a23..ed3d39a 100644
+--- a/bananads/src/menu.c
++++ b/bananads/src/menu.c
+@@ -1485,19 +1485,42 @@ static void ov_draw_level(canvas *c) {   /* the pill's own picture: c is exactly
+         fill(c, sx, cy - S(8), ex, cy + S(8), i < (ov_pct + 5) / 10 ? C_CYAN : C_LINE, 1.0f);
+     }
+ }
++/* the counter's words: the game's own rate when it draws 3D and runs slower than the emulator (a heavy scene: the DS's
++ * frames come every other one; Pokémon White's map: a 3D frame every other DS frame) with the emulator's beside it,
++ * whole frames both (the game's own rate moves by tenths from one two-second reading to the next: 29.8 to 30.3 over a
++ * game at 30), else the emulator's to a tenth, which is also the 2D games'; and the fast-forward's mark, empty when it
++ * is off */
++static void ov_fps_text(char *t, int tn, char *f, int fn) {
++    if (of_game >= 0 && of_val - of_game >= 15)
++        snprintf(t, tn, "%d FPS  emu %d", (of_game + 5) / 10, (of_val + 5) / 10);
++    else snprintf(t, tn, "%d.%d FPS", of_val / 10, of_val % 10);
++    f[0] = 0;
++    if (of_ff) { if (of_ff == 99) snprintf(f, fn, ">> Max"); else snprintf(f, fn, ">> %dx", of_ff); }
++}
++/* its width at px, each digit at the font's widest: the card keeps its length as the numbers change */
++static float ov_fps_w(const char *t, float px) {
++    static int widest;
++    if (!widest) {
++        widest = '0';
++        for (int d = '0', a = 0; d <= '9'; d++) {
++            int adv, lsb; stbtt_GetCodepointHMetrics(&F_MED.f, d, &adv, &lsb);
++            if (adv > a) { a = adv; widest = d; }
++        }
++    }
++    char u[40]; int i;
++    for (i = 0; t[i] && i < (int)sizeof u - 1; i++) u[i] = t[i] >= '0' && t[i] <= '9' ? (char)widest : t[i];
++    u[i] = 0;
++    return text_w_raw(&F_MED, u, px, (int)sizeof u);
++}
+ static void ov_draw_fps(canvas *c) {   /* the counter's own picture: c is exactly its card */
+     ov_card(c, 0, 0, c->w, c->h);
+-    /* the game's own rate when it draws 3D and runs slower than the emulator (a heavy scene: the DS's frames come
+-     * every other one); the emulator's, which is also the 2D games' */
+-    char t[40];
+-    if (of_game >= 0 && of_val - of_game >= 15)
+-        snprintf(t, sizeof t, "%d.%d FPS  emu %d", of_game / 10, of_game % 10, (of_val + 5) / 10);
+-    else snprintf(t, sizeof t, "%d.%d FPS", of_val / 10, of_val % 10);
+-    ov_text_raw(c, &F_MED, t, (float)S(12), (float)S(23), (float)S(17), C_CYAN, (float)(c->w - S(20)));
+-    if (of_ff) {
+-        char f[16]; if (of_ff == 99) snprintf(f, sizeof f, ">> Max"); else snprintf(f, sizeof f, ">> %dx", of_ff);
+-        float fw = text_w_raw(&F_MED, f, (float)S(17), 16);
+-        ov_text_raw(c, &F_MED, f, (float)(c->w - S(12)) - fw, (float)S(23), (float)S(17), C_LIGHT, fw + 2);
++    char t[40], f[16];
++    ov_fps_text(t, sizeof t, f, sizeof f);
++    const float px = (float)S(17), tw = ov_fps_w(t, px);
++    ov_text_raw(c, &F_MED, t, (float)S(12), (float)S(23), px, C_CYAN, tw + 2);
++    if (f[0]) {   /* the fast-forward's mark after a gap */
++        const float fw = ov_fps_w(f, px);
++        ov_text_raw(c, &F_MED, f, (float)S(12) + tw + (float)S(14), (float)S(23), px, C_LIGHT, fw + 2);
+     }
+ }
+ void bmenu_fps(int fps_x10, int ff) { of_val = fps_x10; of_ff = ff; }
+@@ -1584,8 +1607,16 @@ int bmenu_overlay(uint32_t *px, int pitch, int w, int h) {
+     if (of_val >= 0) {   /* the FPS counter, under the pop-ups and the pill */
+         if (of_val != of_built || of_ff != of_built_ff || w != of_for_w || of_game != of_built_game) {
+             canvas probe = { 0, w, strip, sc }, *c = &probe;
+-            int wide = of_game >= 0 && of_val - of_game >= 15;   /* "30.0 FPS  emu 60" */
+-            if (!ov_make(&OF, of_ff ? S(210) + (wide ? S(70) : 0) : wide ? S(188) : S(118), S(34), S(6), S(6), sc, ov_draw_fps)) of_val = -1;
++            /* the card as long as its words: 12 before them and 12 after, and the fast-forward's mark after a gap of
++             * 14. (Until 2026-12-19 a fixed length whatever the numbers: 118 at a 640-wide panel for "60.0 FPS", 210
++             * with the mark at its far end, 280 with both rates: a 336-pixel bar on the RG DS Plus's 1024-wide panel,
++             * over the game's own top-left corner.) */
++            char t[40], f[16];
++            ov_fps_text(t, sizeof t, f, sizeof f);
++            const float px = (float)S(17);
++            int cw = S(12) + (int)ceilf(ov_fps_w(t, px)) + S(12);
++            if (f[0]) cw += S(14) + (int)ceilf(ov_fps_w(f, px)) + S(12);
++            if (!ov_make(&OF, cw, S(34), S(6), S(6), sc, ov_draw_fps)) of_val = -1;
+             of_built = of_val; of_built_ff = of_ff; of_for_w = w; of_built_game = of_game;
+         }
+         if (of_val >= 0) { if (px) ov_blit(&OF, px, pitch, h, 0); drew = 1; }
+diff --git a/bananads/tests/menu_fps_test.c b/bananads/tests/menu_fps_test.c
+new file mode 100644
+index 0000000..c07ca9c
+--- /dev/null
++++ b/bananads/tests/menu_fps_test.c
+@@ -0,0 +1,145 @@
++/* The FPS counter's card (bmenu_overlay's, src/menu.c) is as long as its words. Until 2026-12-19 it had a fixed length
++ * whatever the numbers: 118 at a 640-wide panel for "60.0 FPS", 210 with the fast-forward's mark at its far end, 280
++ * with both rates: a 336-pixel bar on the RG DS Plus's 1024-wide panel, over the game's own top-left corner. Now it
++ * ends a padding after the last letter's ink, and keeps its length as the digits change. Draws the counter into a
++ * panel-sized picture and measures it, at the RG DS Plus's 1024-wide panel and at 640. Needs a TTF font
++ * ($BANANADS_MENU_FONT, else DejaVuSans in one of the usual places); exits 77 (skipped) without one. */
++#include <math.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include "menu.h"
++#include "ra.h"
++
++/* ra.c, as stubs */
++int ra_progress(unsigned *unlocked, unsigned *total) { *unlocked = *total = 0; return 0; }
++int ra_recent(ra_recent_t *out, int max) { (void)out; (void)max; return 0; }
++int ra_popup_take(char *l1, int n1, char *l2, int n2, char *badge, int nb, uint32_t *accent, int *ms) {
++    (void)l1; (void)n1; (void)l2; (void)n2; (void)badge; (void)nb; (void)accent; (void)ms; return 0;
++}
++
++static uint32_t *pic;
++static int W, H;       /* the panel's width and height */
++static float k;        /* its pixels per one of a 640-wide panel (menu.c's S) */
++static int S(int v) { return (int)lroundf((float)v * k); }
++
++static int fails;
++static void expect(int ok, const char *what) {
++    printf("%s %s\n", ok ? "PASS" : "FAIL", what);
++    if (!ok) fails++;
++}
++
++/* the top-left of the picture as a BMP, to look at: run with MENU_FPS_DUMP=<a folder> */
++static void dump(const char *name) {
++    const char *dir = getenv("MENU_FPS_DUMP");
++    if (!dir || !*dir) return;
++    char p[600];
++    snprintf(p, sizeof p, "%s/%s-%d.bmp", dir, name, W);
++    FILE *f = fopen(p, "wb");
++    if (!f) return;
++    const int cw = W < 560 ? W : 560, ch = H < 110 ? H : 110, row = (cw * 3 + 3) & ~3;
++    unsigned char h[54] = { 'B', 'M' };
++    const unsigned size = 54 + (unsigned)row * (unsigned)ch;
++    for (int i = 0; i < 4; i++) { h[2 + i] = (unsigned char)(size >> (8 * i)); h[18 + i] = (unsigned char)(cw >> (8 * i)); h[22 + i] = (unsigned char)(ch >> (8 * i)); }
++    h[10] = 54; h[14] = 40; h[26] = 1; h[28] = 24;
++    fwrite(h, 1, 54, f);
++    for (int y = ch - 1; y >= 0; y--) {
++        unsigned char line[560 * 3 + 3] = { 0 };
++        for (int x = 0; x < cw; x++) {
++            const uint32_t px = pic[(size_t)y * W + x];
++            line[x * 3] = (unsigned char)(px & 255); line[x * 3 + 1] = (unsigned char)((px >> 8) & 255); line[x * 3 + 2] = (unsigned char)((px >> 16) & 255);
++        }
++        fwrite(line, 1, (size_t)row, f);
++    }
++    fclose(f);
++}
++
++/* the counter over a plain picture: the card's width in pixels (0: nothing drawn), and where the words' ink ends
++ * (the accent colour: red well above blue; the card's border is neutral) */
++static int card(int *ink_right) {
++    const uint32_t bg = 0x556677;
++    for (int i = 0; i < W * H; i++) pic[i] = bg;
++    const int drew = bmenu_overlay(pic, W, W, H);
++    int right = -1, ink = -1;
++    for (int y = 0; y < H; y++)
++        for (int x = 0; x < W; x++) {
++            const uint32_t p = pic[(size_t)y * W + x];
++            if (p == bg) continue;
++            if (x > right) right = x;
++            if ((int)((p >> 16) & 255) - (int)(p & 255) > 40 && x > ink) ink = x;
++        }
++    *ink_right = ink;
++    return drew && right >= 0 ? right + 1 : 0;
++}
++
++static void at_width(int w) {
++    W = w; H = w * 3 / 4; k = w / 640.0f;
++    free(pic);
++    if (!(pic = malloc((size_t)W * H * 4))) { perror("malloc"); exit(2); }
++    const int pad = S(12);
++    printf("at %d wide (a pixel of the 640-wide design is %.2f here; the padding is %d px):\n", w, k, pad);
++    int ink;
++    bmenu_fps_game(-1);
++    bmenu_fps(600, 0);   /* "60.0 FPS" */
++    int c = card(&ink), c0 = c;
++    dump("fps");
++    printf("  \"60.0 FPS\": the card %d px, its words end at %d: %d px after them\n", c, ink, c - 1 - ink);
++    expect(c > 0 && ink > 0, "drawn");
++    expect(c - 1 - ink >= pad - 2 && c - 1 - ink <= pad + 8, "the card ends a padding after the words");
++    expect(c < S(118), "shorter than the fixed 118 (of a 640-wide panel) it was");
++    bmenu_fps(599, 0);
++    c = card(&ink);
++    printf("  \"59.9 FPS\": the card %d px\n", c);
++    expect(c == c0, "the same length with other digits");
++    bmenu_fps(110, 0);
++    c = card(&ink);
++    printf("  \"11.0 FPS\": the card %d px\n", c);
++    expect(c == c0, "the same length with narrow digits");
++    bmenu_fps(600, 0);
++    bmenu_fps_game(300);   /* "30 FPS  emu 60" */
++    c = card(&ink);
++    dump("fps-emu");
++    printf("  \"30 FPS  emu 60\": the card %d px, its words end at %d: %d px after them\n", c, ink, c - 1 - ink);
++    expect(c - 1 - ink >= pad - 2 && c - 1 - ink <= pad + 8, "with both rates too");
++    expect(c <= S(188), "shorter than the fixed 188 it was");
++    bmenu_fps_game(297);   /* 29.7: "30 FPS  emu 60" all the same (the game's own rate in whole frames) */
++    const int c_low = card(&ink);
++    bmenu_fps_game(303);
++    const int c_high = card(&ink);
++    expect(c_low == c && c_high == c, "the game's own 29.7 and 30.3: \"30 FPS\", the same card");
++    bmenu_fps_game(300);
++    bmenu_fps_game(-1);
++    bmenu_fps(1519, 3);   /* "151.9 FPS" and ">> 3x" */
++    c = card(&ink);
++    dump("fps-ff");
++    printf("  \"151.9 FPS  >> 3x\": the card %d px (%d more than the words alone)\n", c, c - c0);
++    expect(c > c0 && c - c0 < S(86), "the fast-forward's mark after a gap, not at a fixed far end");
++    expect(c < S(210), "shorter than the fixed 210 it was");
++    bmenu_fps(600, 99);   /* ">> Max" */
++    c = card(&ink);
++    printf("  \"60.0 FPS  >> Max\": the card %d px\n", c);
++    expect(c > c0 && c < S(210), "\"Max\" too");
++    bmenu_fps_game(300);
++    c = card(&ink);
++    printf("  \"30 FPS  emu 60  >> Max\": the card %d px\n", c);
++    expect(c < S(280), "with both rates and the mark: shorter than the fixed 280 it was");
++    bmenu_fps(-1, 0);
++    c = card(&ink);
++    expect(c == 0, "hidden: nothing drawn");
++}
++
++int main(void) {
++    if (!getenv("BANANADS_MENU_FONT")) {
++        const char *const fonts[] = { "/usr/share/fonts/TTF/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
++            "/usr/share/fonts/dejavu/DejaVuSans.ttf" };
++        for (int i = 0; i < 3; i++) if (!access(fonts[i], R_OK)) { setenv("BANANADS_MENU_FONT", fonts[i], 1); break; }
++        if (!getenv("BANANADS_MENU_FONT")) { puts("SKIP: no TTF font (set BANANADS_MENU_FONT)"); return 77; }
++    }
++    setenv("BANANA_LANGUAGE", "en", 1);
++    at_width(1024);
++    at_width(640);
++    printf("%s\n", fails ? "FAILED" : "all passed");
++    return fails ? 1 : 0;
++}

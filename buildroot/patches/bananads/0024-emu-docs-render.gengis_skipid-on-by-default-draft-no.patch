@@ -1,7 +1,7 @@
 From 5d58c790e2cff0f0a77e05a974a93557dc75f744 Mon Sep 17 00:00:00 2001
 From: BananaDS <bananads@localhost>
 Date: Sat, 19 Dec 2026 16:00:00 +0000
-Subject: [PATCH 24/28] emu/docs: render.gengis_skipid on by default (draft: no
+Subject: [PATCH 24/32] emu/docs: render.gengis_skipid on by default (draft: no
  issue number yet)
 
 Exact: on the handheld the 3D checksums of 30 windows of the owner's scene are the baseline's with it on (the units it

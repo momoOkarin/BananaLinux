@@ -1,7 +1,7 @@
 From 8ebd2295d9aea2116426017b2edef6b79101c541 Mon Sep 17 00:00:00 2001
 From: BananaDS <bananads@localhost>
 Date: Sat, 19 Dec 2026 16:00:00 +0000
-Subject: [PATCH 28/28] =?UTF-8?q?docs/PERF.md:=20the=20fast-forward=20roun?=
+Subject: [PATCH 28/32] =?UTF-8?q?docs/PERF.md:=20the=20fast-forward=20roun?=
  =?UTF-8?q?d=20on=20the=20RG=20DS=20Plus=20=E2=80=94=20what=20was=20measur?=
  =?UTF-8?q?ed,=20what=20shipped,=20what=20did=20not=20(draft:=20no=20issue?=
  =?UTF-8?q?=20number=20yet)?=

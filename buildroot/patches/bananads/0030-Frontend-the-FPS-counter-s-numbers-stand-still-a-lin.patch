@@ -1,0 +1,216 @@
+From 650201e3c8b377af02e757566170cd5b571cddef Mon Sep 17 00:00:00 2001
+From: BananaDS <bananads@localhost>
+Date: Sat, 19 Dec 2026 16:00:00 +0000
+Subject: [PATCH 30/32] Frontend: the FPS counter's numbers stand still (a line
+ through two seconds of readings), and kms.frame_dump (draft: no issue number
+ yet)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The owner's report on the RG DS Plus: the counter's numbers are unsteady at normal speed and read above 60. The frames
+of the last half second were doubled: 30 of them read 60.0, and 29 or 31, every other reading as the two clocks
+drifted past each other, 58.0 and 62.0, over a game running at a steady 59.999. At normal speed the emulator is paced
+by the panels' refresh (kms.pace), one DS frame a refresh: its rate is the panels', nothing above it to cap.
+
+bmenu_fps now gets the emulator's rate from RateFit (src/ratefit.h) over the last two seconds, four readings a
+second: on the handheld, in Pokémon White, the emulator's 60.0 at every reading of 30 s (the lines 60.00). The game's
+own 3D frames likewise (with no 3D in a quarter second the emulator's rate is the game's, as before; Pokémon White's
+map swaps its 3D frame every other DS frame: the game's own 30). A line starts over when the counter comes on or
+fast-forward changes. The emulator's thread notes each frame's start in Display::frame_start, stored to frame_us
+after the frame is counted. With kms.stats on, a line every two seconds says what the counter shows.
+
+kms.frame_dump=<file>: the top panel's picture with its overlay as it goes to the screen, written once, three
+seconds in (XRGB8888): to look at what was drawn over the game.
+
+docs/SETTINGS.md: kms.frame_dump; the counter's line under kms.stats; kms.ff_draw's rule as the code has it (taken
+as behind until the smoothed speed reaches 95% of kms.ff_speed's, and again under 85% of it); kms.frame_times' row,
+cut short where it was written.
+---
+ bananads/docs/SETTINGS.md     |  7 +--
+ bananads/src/frontend_kms.cpp | 97 ++++++++++++++++++++++++++++++-----
+ 2 files changed, 89 insertions(+), 15 deletions(-)
+
+diff --git a/bananads/docs/SETTINGS.md b/bananads/docs/SETTINGS.md
+index 3696d21..afddf34 100644
+--- a/bananads/docs/SETTINGS.md
++++ b/bananads/docs/SETTINGS.md
+@@ -166,9 +166,10 @@ key can also come from the environment as `BANANADS_<KEY>` (dots become undersco
+ | `kms.queue` | `2` | the most finished frames waiting for the screen (1-3); past that the oldest is dropped. Frames are committed one per refresh, so a game whose frames take 19 and 12 ms in turn still shows a new one at every refresh |
+ | `kms.pace_phase` | `on` | with a shader drawing every frame (`kms.shader`) and `kms.pace=display` (not `kms.lowlat`, which aims its own): where in the refresh the emulator's frames run. The GPU's pass for a frame starts at the flip that takes it off the queue and reads and writes ~10 MB (~7 ms of the refresh at 3x on the RG DS Plus); the emulator's frames are timed at the panels' rate by a timer of their own, so where the first one happened to start decided, for the whole game, whether every frame (and the 2D thread's lines) ran during that pass, waiting on memory the GPU kept busy. `on`: once a second the frames' schedule is checked against the top panel's vblank and moved (when over 1 ms off) so a frame is done 3 ms before a vblank, by the 90th percentile of the last 120 frames' times: a frame that fits the refresh after the pass then runs while the GPU is idle, and the pass never overlaps a frame's end. A move starts one frame up to half a refresh sooner or later. A `[kms] pace phase` line says where. Same pictures and sound; `off`: as before (results: see the commit) |
+ | `kms.rt` | `on` | the presenter (the thread that commits the frames) at `SCHED_FIFO` 5, below the sound thread, as SuperDrastic's: a late wake-up finds the last flip still pending and the frame waits a refresh |
+-| `kms.stats` | `0` | every this many frames shown, log the rate of new frames on the panels, the frames emulated per second, the refreshes that showed no new frame and the frames dropped |
+-| `kms.ff_draw` | `4` | which frames fast-forward draws (src/ffdraw.h). `refresh`: only the frame about to be shown, at most one a refresh; `half`: one every two refreshes; a number (`3`, `4`): one every that many refreshes, but only while the emulator can't keep up with `kms.ff_speed` (its smoothed speed under nine tenths of it: a light game that reaches 2x with a frame a refresh keeps one a refresh); at normal speed the rule is always one a refresh. With `kms.ff_render=idle` the drawn frames do not hold the emulator's thread back, but the render threads still draw them, and their work is heat: on the RG DS Plus in Pokémon White at 4x, three minutes of fast-forward from 50 °C run at 125 emulated frames a second with one drawn frame a refresh (the SoC reaches its 70 °C trip after half a minute), 137 with `3` and 143 with `4`, which stays at 1608 MHz and 70 °C (PERF.md, the fast-forward section). `every`: every frame, as before. The frames in between are emulated with their 2D lines and their 3D picture left alone: the 2D thread has nothing to do, Gengis starts no frame, and the next drawn frame brings both up to date from memory as it is then, so what is shown is the frame that is shown, only drawn less often. A frame is always drawn when something reads its picture back: the first one, a savestate, the in-game menu, a change of the output format, and while the game has a display capture running or armed; a savestate's picture is the last frame drawn, which may be a refresh old. Needs the Banana 2D engine and Gengis (with another renderer every frame is drawn, with a log line). The emulation, the sound and the saves are the same either way |
+-| `kms.frame_times` | `0` | `N`: every `N` emulated frames a log line with where the wall time of the frames went (mean and max ms), drawn and undrawn (fast-forward's) frames apart: before `run_frame`, `run_frame` itself, after it (the 2D fence, the publish) and the pacer's wait. Measures only |
++| `kms.stats` | `0` | every this many frames shown, log the rate of new frames on the panels, the frames emulated per second, the refreshes that showed no new frame and the frames dropped; and every two seconds what the FPS counter shows (`[kms] counter: …`) |
++| `kms.ff_draw` | `4` | which frames fast-forward draws (src/ffdraw.h). `refresh`: only the frame about to be shown, at most one a refresh; `half`: one every two refreshes; a number (`3`, `4`): one every that many refreshes, but only while the emulator can't keep up with `kms.ff_speed` (it starts out taken as behind, and is so again, until its smoothed speed reaches 95% of `kms.ff_speed`'s and from 85% of it: a light game that reaches 2x with a frame a refresh keeps one a refresh); at normal speed the rule is always one a refresh. With `kms.ff_render=idle` the drawn frames do not hold the emulator's thread back, but the render threads still draw them, and their work is heat: on the RG DS Plus in Pokémon White at 4x, three minutes of fast-forward from 50 °C run at 125 emulated frames a second with one drawn frame a refresh (the SoC reaches its 70 °C trip after half a minute), 137 with `3` and 143 with `4`, which stays at 1608 MHz and 70 °C (PERF.md, the fast-forward section). `every`: every frame, as before. The frames in between are emulated with their 2D lines and their 3D picture left alone: the 2D thread has nothing to do, Gengis starts no frame, and the next drawn frame brings both up to date from memory as it is then, so what is shown is the frame that is shown, only drawn less often. A frame is always drawn when something reads its picture back: the first one, a savestate, the in-game menu, a change of the output format, and while the game has a display capture running or armed; a savestate's picture is the last frame drawn, which may be a refresh old. Needs the Banana 2D engine and Gengis (with another renderer every frame is drawn, with a log line). The emulation, the sound and the saves are the same either way |
++| `kms.frame_times` | `0` | `N`: every `N` emulated frames a log line with where the wall time of the frames went (mean and max ms), drawn and undrawn (fast-forward's) frames apart: before `run_frame`, `run_frame` itself, after it (the 2D fence, the publish) and the pacer's wait. Measures only the emulator's thread's own time; the line is `[kms] frame times (drawn frames, N): …`, and one for the undrawn ones |
++| `kms.frame_dump` | (none) | `<file>`: a measurement aid: the top panel's picture with its overlay (the FPS counter, a pop-up) as it goes to the screen, written once, three seconds after the first frame: XRGB8888, the panel's width by its height, a row of pixels a line (1024x768 on the RG DS Plus: 3 MB, read back from the scanout buffer on the presenter's thread, so that one frame is late). Unset: nothing |
+ | `kms.ff_auto` | (none) | a measurement aid, for a run started from a script: `<on>` or `<on>:<off>` (emulated frames from the start): fast-forward turns itself on, at `kms.ff_speed`'s speed, when the emulator's thread reaches the first frame, and off at the second, as R2 or F + X would (a log line says so). Unset: nothing |
+ | `kms.ff_render` | `idle` | (fast-forward with `kms.ff_draw`) `wait`, as before: every frame's end waits for the drawing of the frame before, so the emulator never runs more than a frame ahead of the render threads; at 4x, where the drawn frame before is still being rasterized then, the emulator's thread sat out every frame in between (Pokémon White at 4x: 57 emulated/s with the four cores 289% busy). `idle`: a frame fast-forward would draw is drawn only while the 2D thread has nothing left to draw, and a frame that isn't drawn waits for nothing: the emulator's thread runs at its own pace and the render threads follow it. Fewer frames shown (one each time the last one's 3D is done: about 35 a second there, where the panels refresh 60 times), as many emulated as the emulator can run. A frame that has to be drawn whatever (a savestate's, the menu's, a display capture's) waits for the frames before it. The frame shown is still drawn from memory as it was at its own lines' time, as with every `kms.ff_draw` mode. No effect without fast-forward |
+ | `kms.autoskip` | `on` | `kms.ff_render=idle`'s rule at normal speed: a frame is drawn only while the 2D thread has nothing left to draw and the last drawn frame is 0.9 of a refresh old, and one that isn't is emulated without being drawn, as fast-forward's are. Without it, a frame whose drawing the render threads can't finish before the next one waits for them and the game runs slow: at render.scale 4 in heavy scenes (Pokémon White's field) the panels show 30 frames a second and the game runs at half speed; with it the game keeps its speed and the panels show about 30 frames a second. An emulator that keeps up draws every frame, as before. A drawn frame's 3D is started by its first line, as under fast-forward (one frame newer against the 2D layers than a frame started at line 215), and a frame that has to be drawn whatever (a savestate's, the menu's, a display capture's) waits for the frames before it. Off with `kms.lowlat` and run-ahead. The emulation, the sound and the saves are the same either way |
+diff --git a/bananads/src/frontend_kms.cpp b/bananads/src/frontend_kms.cpp
+index 7afa28b..0e58d23 100644
+--- a/bananads/src/frontend_kms.cpp
++++ b/bananads/src/frontend_kms.cpp
+@@ -67,6 +67,7 @@
+ #include "Platform.h"
+ #include "cpugov.h"
+ #include "ffdraw.h"
++#include "ratefit.h"
+ #include "ffspeed.h"
+ #include "frontend.h"
+ #ifdef BANANADS_GENGIS
+@@ -333,6 +334,11 @@ struct Display {
+     // statistics (kms.stats, the governor)
+     std::atomic<long> made{0}, dropped{0}, shown{0};
+     std::atomic<long> undrawn{0};   // kms.ff_draw: frames emulated without drawing (fast-forward)
++    // the FPS counter's time axis (ratefit.h): when the last frame counted started. The emulator's thread notes the
++    // frame's start in frame_start and the count is followed by the store, so a reading of the count then the time
++    // belongs to one frame
++    std::atomic<long long> frame_us{0};
++    long long frame_start = 0;
+     long repeats = 0;
+     long long last_flip = 0;
+ 
+@@ -963,6 +969,7 @@ struct Display {
+             state[s] = QUEUED;
+             queue.push_back(s);
+             made++;
++            frame_us.store(frame_start, std::memory_order_relaxed);   // (after the count: the FPS counter reads both)
+             while ((int)queue.size() > depth) {
+                 state[queue.front()] = FREE;
+                 queue.pop_front();
+@@ -1054,7 +1061,27 @@ struct Display {
+             }
+             if (touched) touched(b->map);
+         }
++        // kms.frame_dump=<file>: the top panel's picture with its overlay as it goes to the screen, written once, three
++        // seconds after the first one (XRGB8888, w x h, a row of w pixels a line): to look at what was drawn (tests)
++        if (!dump_path.empty() && b && b->map) {
++            const long long t = now_us();
++            if (!dump_first) dump_first = t;
++            if (t - dump_first >= 3000000) {
++                if (FILE* f = fopen(dump_path.c_str(), "wb")) {
++                    std::vector<uint32_t> row((size_t)b->w);
++                    for (uint32_t y = 0; y < b->h; y++) {
++                        row_to32(*b, y, row.data(), b->w);
++                        fwrite(row.data(), 4, (size_t)b->w, f);
++                    }
++                    fclose(f);
++                    Log(LogLevel::Info, "[kms] frame_dump: %s, %ux%u, written on the presenter's thread\n", dump_path.c_str(), b->w, b->h);
++                } else Log(LogLevel::Warn, "[kms] frame_dump: %s not opened\n", dump_path.c_str());
++                dump_path.clear();
++            }
++        }
+     }
++    std::string dump_path;   // kms.frame_dump
++    long long dump_first = 0;
+     // kms.commit_thread: the commits made blocking, on a thread of their own at SCHED_FIFO. A nonblocking commit
+     // programs the display in a kernel worker (an ordinary-priority kworker): with every core busy at 4x (the Gengis
+     // threads, the 2D thread) it ran late, and frames committed up to 5.5 ms before the top panel's vblank were shown
+@@ -2163,6 +2190,7 @@ int run_kms(Emu& emu, const Config& cfg) {
+     start_mark("alsa");
+ #endif
+     dp.shot_dir = cfg.str("screenshot.dir", "/data/screenshots");  // F + L2's PNGs (RetroArch's go there too)
++    dp.dump_path = cfg.str("kms.frame_dump", "");
+     dp.shot_game = emu.game();
+     GovFeed feed;
+     feed.scale = emu.scale();
+@@ -2591,6 +2619,7 @@ int run_kms(Emu& emu, const Config& cfg) {
+                 ra_frame();
+                 companion_frame((uint64_t)emu_frames);
+                 dp.undrawn++;
++                dp.frame_us.store(t_start, std::memory_order_relaxed);
+                 ft_t3 = ft_every ? now_us() : 0;
+                 pace.wait();
+                 ft_t4 = now_us(), ft_note(1);
+@@ -2678,6 +2707,7 @@ int run_kms(Emu& emu, const Config& cfg) {
+             const bool fenced = emu.frame_fence(fence);
+             feed.frame_time(std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - work0).count());
+             dp.ra_now = shown_ahead ? ra_n : 0;
++            dp.frame_start = t_start;
+             dp.publish(s, depth, fenced, fence, lowlat || !dp.trace.empty() ? t_start : 0, lowlat && !ff ? aim : 0, aim_slips);
+             // kms.lowlat: the next frame aimed at the next deadline, started its measured time (the emulator's + the
+             // presenter's, + kms.lowlat_pad_us; at most two refreshes) before it, or at once if that has passed. Never
+@@ -2856,7 +2886,12 @@ int run_kms(Emu& emu, const Config& cfg) {
+     std::vector<pollfd> pfd;
+     long shown_mark = 0, made_mark = 0, drop_mark = 0, rep_mark = 0, undrawn_mark = 0;
+     long long since = now_us();
+-    long fps_mark = 0, swaps_mark = 0;
++    // the FPS counter's readings (ratefit.h): the emulated frames' and the game's own 3D frames' lines through the
++    // last two seconds, what the two numbers show, and whether the counter was on at the last reading
++    RateFit fps_fit, game_fit;
++    int fps_shown = -1, game_shown = -1, fps_ff = 0, fps_log = 0;
++    bool fps_on = false;
++    long g_prev = emu.swaps3d();
+     long long fps_since = since;
+     bmenu_fps(-1, 0);
+     while (run.load()) {
+@@ -3031,17 +3066,55 @@ int run_kms(Emu& emu, const Config& cfg) {
+         }
+         if (g_quit) break;
+ 
+-        // the FPS counter (kms.fps, or the menu's; always while fast-forwarding): the frames emulated a second, twice
+-        // a second
+-        if (const long long t = now_us(); t - fps_since >= 500000) {
+-            const long m = dp.made.load() + dp.undrawn.load(), g = emu.swaps3d();
+-            if (g_opts.fps || g_ff.load()) {
+-                bmenu_fps((int)((m - fps_mark) * 10000000LL / (t - fps_since)), g_ff.load());
+-                // the game's own frames (#37): with no 3D in this half second, the emulator's rate is the game's
+-                bmenu_fps_game(g > swaps_mark ? (int)((g - swaps_mark) * 10000000LL / (t - fps_since)) : -1);
+-            } else bmenu_fps(-1, 0);
+-            fps_mark = m;
+-            swaps_mark = g;
++        // the FPS counter (kms.fps, or the menu's; always while fast-forwarding): the frames emulated a second, and
++        // the game's own 3D frames. Read four times a second; each number is the line through the last two seconds of
++        // readings (ratefit.h), so it stands still while the game does. (Until 2026-12-19 the frames of the last half
++        // second were doubled: 30 of them, a steady 59.999, read 60.0, and 29 or 31, every other reading as the two
++        // clocks drifted past each other, 58.0 and 62.0.) At normal speed the emulator is paced by the panels' refresh
++        // (kms.pace), one DS frame a refresh: its rate is the panels', never above it.
++        if (const long long t = now_us(); t - fps_since >= 250000) {
++            long m = dp.made.load() + dp.undrawn.load(), g = emu.swaps3d();
++            long long tf = dp.frame_us.load();
++            if (long m2; m2 = dp.made.load() + dp.undrawn.load(), m2 != m) {   // (a frame was counted in between: again)
++                m = m2;
++                g = emu.swaps3d();
++                tf = dp.frame_us.load();
++            }
++            const int ff_now = g_ff.load();
++            const bool on = g_opts.fps || ff_now != 0;
++            if (on && (!fps_on || ff_now != fps_ff)) {   // (come on, or fast-forward changed: no line across that)
++                fps_fit.reset(tf, m);
++                game_fit.reset(tf, g);
++                fps_shown = -1;
++                game_shown = -1;
++            }
++            if (on) {
++                fps_fit.add(tf, m);
++                fps_shown = rate_tenths(fps_fit.per_second(), fps_shown);
++                // the game's own frames (#37): with no 3D in this quarter second, the emulator's rate is the game's
++                if (g > g_prev) {
++                    game_fit.add(tf, g);
++                    game_shown = rate_tenths(game_fit.per_second(), game_shown);
++                } else {
++                    game_fit.reset(tf, g);
++                    game_shown = -1;
++                }
++                bmenu_fps(fps_shown, ff_now);
++                bmenu_fps_game(game_shown);
++                if (every > 0 && ++fps_log >= 8) {   // (kms.stats on: what the counter shows, every two seconds)
++                    fps_log = 0;
++                    char own[48];
++                    if (game_shown >= 0) snprintf(own, sizeof own, "the game's own %d.%d", game_shown / 10, game_shown % 10);
++                    else snprintf(own, sizeof own, "no 3D");
++                    Log(LogLevel::Info, "[kms] counter: %s, the emulator's %d.%d FPS%s (the lines through the readings: %.2f and %.2f a second)\n",
++                        own, fps_shown / 10, fps_shown % 10, ff_now ? ", fast-forward on" : "", game_fit.per_second(), fps_fit.per_second());
++                }
++            } else {
++                bmenu_fps(-1, 0);
++            }
++            fps_on = on;
++            fps_ff = ff_now;
++            g_prev = g;
+             fps_since = t;
+         }
+ 

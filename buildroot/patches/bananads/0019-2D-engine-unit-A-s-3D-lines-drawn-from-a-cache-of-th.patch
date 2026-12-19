@@ -1,7 +1,7 @@
 From 725e8f60ae8aa3e4503132a82bc725019f167222 Mon Sep 17 00:00:00 2001
 From: BananaDS <bananads@localhost>
 Date: Sat, 19 Dec 2026 16:00:00 +0000
-Subject: [PATCH 19/28] 2D engine: unit A's 3D lines drawn from a cache of
+Subject: [PATCH 19/32] 2D engine: unit A's 3D lines drawn from a cache of
  their split products (render.2d_skip_a, draft: no issue number yet)
 
 At 3x/4x with the 2D thread and render.2d_fast, a unit-A line whose 2D inputs are all as when it was

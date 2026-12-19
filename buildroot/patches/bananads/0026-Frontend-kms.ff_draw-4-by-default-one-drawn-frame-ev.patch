@@ -1,7 +1,7 @@
 From 9a2371b078ef3aa13de3c062fd5085bcfa9bbdaf Mon Sep 17 00:00:00 2001
 From: BananaDS <bananads@localhost>
 Date: Sat, 19 Dec 2026 16:00:00 +0000
-Subject: [PATCH 26/28] Frontend: kms.ff_draw=4 by default, one drawn frame
+Subject: [PATCH 26/32] Frontend: kms.ff_draw=4 by default, one drawn frame
  every four refreshes while fast-forwarding (draft: no issue number yet)
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8

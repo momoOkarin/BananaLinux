@@ -1,7 +1,7 @@
 From d192c40e0b7f42c5337eb9666bfc643c9f25d103 Mon Sep 17 00:00:00 2001
 From: BananaDS <bananads@localhost>
 Date: Sat, 19 Dec 2026 16:00:00 +0000
-Subject: [PATCH 20/28] gengis: translucent batches end at 4x's unit tops and
+Subject: [PATCH 20/32] gengis: translucent batches end at 4x's unit tops and
  the context lines trim for them too (render.gengis_trimtrl, draft: no issue
  number yet)
 

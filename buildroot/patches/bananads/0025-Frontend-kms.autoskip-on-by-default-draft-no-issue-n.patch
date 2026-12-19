@@ -1,7 +1,7 @@
 From 0609c499e931134fee7f833d5f912816a0efbd0f Mon Sep 17 00:00:00 2001
 From: BananaDS <bananads@localhost>
 Date: Sat, 19 Dec 2026 16:00:00 +0000
-Subject: [PATCH 25/28] Frontend: kms.autoskip on by default (draft: no issue
+Subject: [PATCH 25/32] Frontend: kms.autoskip on by default (draft: no issue
  number yet)
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
