@@ -711,6 +711,9 @@ namespace banana
 			add(BD, "nds", "Frame pacing", "How DS frames line up with the screens.",
 				bds, "kms.pace", { "Panels", "DS rate" }, { "display", "ds" });
 			items.back().hints = { "A new frame every screen refresh: the smoothest. Games run 0.3% fast, the sound matched.", "The DS's own speed. A frame shows twice about every 6 seconds." };
+			add(BD, "nds", "Fast-forward sound", "What a DS game sounds like while fast-forwarding.",
+				bds, "kms.ff_sound", { "On", "Off" }, { "on", "off" });
+			items.back().hints = { "The game's sound plays on, sped up with the game, at its own pitch.", "Silent while fast-forwarding." };
 			// experimental: BananaDS's kms.lowlat (its docs/SETTINGS.md): no queue, frames aimed at the vblank
 			// (run-ahead left out in 0.5.0: it never fit a refresh on these handhelds, agent-qa LL2; run-bananads turns a card's into on)
 			add(BD, "nds", "Low latency (experimental)", "How soon a press shows on the screens. Experimental.",
@@ -1286,7 +1289,7 @@ namespace banana
 			// (the two rows main gained since: the RetroAchievements account and Apps in play time)
 			{ "System", { "Language", "Time zone", "Updates", "Second SD card", "Hotkeys", "First-time setup", "Reset options", "Parental controls", "RetroAchievements account", "Apps in play time", "About", "Credits", "Developer options" } },
 			{ "SuperDrastic", { "Shader", "3D resolution", "CPU clock", "Frame pacing", "Threaded 3D", "Microphone", "Low latency (experimental)", "Hotkeys", "Reset buttons", "Reset DraStic" } },
-			{ "BananaDS", { "Shader", "3D resolution", "CPU clock", "Frame pacing", "Timing", "DS CPU speed", "Microphone", "Mic sensitivity", "Edge marking", "Fog", "Low latency (experimental)", "Hotkeys", "Reset BananaDS" } },
+			{ "BananaDS", { "Shader", "3D resolution", "CPU clock", "Frame pacing", "Fast-forward sound", "Timing", "DS CPU speed", "Microphone", "Mic sensitivity", "Edge marking", "Fog", "Low latency (experimental)", "Hotkeys", "Reset BananaDS" } },
 			{ "Picture & sound", { "Shader", "Screen border", "Picture size", "VSync", "Audio latency", "Integer scaling", "Game Boy colours", "GBC colour correction" } },
 		};
 		auto place = [&](const std::string& section, const std::string& name)

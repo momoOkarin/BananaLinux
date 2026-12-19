@@ -242,6 +242,13 @@ handhelds themselves.
 - **In-game menu**: F or HOME (or a button set to Menu) pauses the game and opens SuperDrastic's menu, in BananaOS's colours, on both panels: Resume,
   Save and Load (8 slots with their pictures; a load can be undone), Quick settings (volume and brightness the way
   bananad keeps them, the microphone's meter and a blow), Restart game, Quit game. Touch works on it too.
+- **Fast-forward**: R2 while held, or F + X on and off, at the speed Quick settings' Fast-forward row says (Off,
+  2x, 3x, 4x or Max, as fast as the CPU keeps up; `kms.ff_speed`). The sound plays on by default, sped up at its
+  own pitch: the frontend measures the speed the game runs at every frame, and the time stretch (`audio.stretch`,
+  the rate servo's) compresses the sound to that tempo while the resampler stays at 1x (fixed speeds snap to the
+  pacer's 2x/3x/4x; Max follows what the CPU manages). Settings > Nintendo DS > BananaDS > Fast-forward sound Off
+  (`kms.ff_sound = off`), or `kms.ff_mute = on` in bananads.conf, silences fast-forward as before (and that
+  silence still drops its queued samples on the way back, #159).
 - **Clocks**: its own governor: under `banana-perf superdrastic`'s `performance` governor it lowers
   `scaling_max_freq` a step at a time while the game keeps the DS's pace, steps up as soon as it falls a frame
   behind (and keeps off that clock for a while, remembered per game in `/data/bananads/cpugov`), and puts it back on

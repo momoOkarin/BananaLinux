@@ -1,0 +1,183 @@
+diff --git a/bananads/CMakeLists.txt b/bananads/CMakeLists.txt
+index 606d493..a0fce5c 100644
+--- a/bananads/CMakeLists.txt
++++ b/bananads/CMakeLists.txt
+@@ -299,7 +299,7 @@ target_include_directories(bananads-tests PRIVATE src)
+ target_link_libraries(bananads-tests PRIVATE core bananads-net pthread ${CMAKE_DL_LIBS})
+ add_test(NAME host COMMAND bananads-tests)
+ 
+-# The CPU governor against a simulated game on a made-up cpufreq folder (tests/cpugov_test.cpp, ~90 s).
++# The CPU governor against a simulated game on a made-up cpufreq folder (tests/cpugov_test.cpp, ~170 s).
+ add_executable(bananads-cpugov-test tests/cpugov_test.cpp src/cpugov.cpp src/config.cpp src/emu.cpp src/prof.cpp src/platform.cpp src/mic.cpp src/wifi.cpp)
+ target_include_directories(bananads-cpugov-test PRIVATE src)
+ target_link_libraries(bananads-cpugov-test PRIVATE core bananads-net pthread ${CMAKE_DL_LIBS})
+diff --git a/bananads/docs/SETTINGS.md b/bananads/docs/SETTINGS.md
+index 4e74190..d680f15 100644
+--- a/bananads/docs/SETTINGS.md
++++ b/bananads/docs/SETTINGS.md
+@@ -175,6 +175,7 @@ key can also come from the environment as `BANANADS_<KEY>` (dots become undersco
+ | `cpugov.tail` | `1.4` | a step down only while the slowest frames (the 99th percentile of the last ~10 s), scaled to the lower clock, would take under this many frames (16.67 ms); a game that alternates heavy and light frames otherwise steps down until each heavy one misses its refresh. `0`: no check |
+ | `cpugov.sum_limit` | `auto` | a step down only while the summed load of BananaDS's threads (sound, mic and cpugov's own left out) in the clean windows, scaled to the lower clock, stays under this many cores; that sum at 3.7 cores or more is a step up like a busiest thread at 96%. `auto`: 3.3 at `render.scale` 3 and 4 (the frame is drawn by every thread together: Gengis's, the 2D thread, the emulator's), off at 1x/2x; `0`: off. Any late frame while the kernel's thermal cap (the cpufreq cooling device, cooling state > 0) holds the CPU down neither strikes nor bans a clock, at every scale (the RG DS Plus trips at 70 C: at 4x after ~40 s) |
+ | `cpugov.max_soft` | `off` | `on`: past `cpugov.max_khz` while the game can't keep up |
++| `cpugov.cap_4x_khz` | `1608000` | at `render.scale=4` the highest clock cpugov may use, whatever `cpugov.max_khz` and `cpugov.max_soft` say (the savestate boost too); `0`: none. The handhelds' kernel thermal cap (70 C on the RG DS Plus) trips at 4x after ~36 s at 1992 MHz and after ~77 s at 1608 MHz, and 1608 MHz costs 1.5% of the frame rate at 4x (1416 MHz: 13%), so the top is held there. Other scales: as `cpugov.max_khz` |
+ | `cpugov.memory` | `on` | remember per game (and scale) the clocks that were late, in `cpugov.dir` |
+ | `cpugov.dir` | `$BANANADS_DATA/cpugov` | |
+ | `cpugov.log` | `off` | a log line per 250 ms decision window |
+diff --git a/bananads/src/cpugov.cpp b/bananads/src/cpugov.cpp
+index ad6f9d4..44f8977 100644
+--- a/bananads/src/cpugov.cpp
++++ b/bananads/src/cpugov.cpp
+@@ -19,7 +19,8 @@
+ //
+ // Settings: cpugov (on), cpugov.min_khz (1104000: 816 MHz dropped frames at 2x even in a still scene),
+ // cpugov.max_khz (the hardware's top), cpugov.max_soft (off: past max_khz while the game can't keep up),
+-// cpugov.memory (on), cpugov.dir ($BANANADS_DATA/cpugov), cpugov.log (off: a line per window).
++// cpugov.cap_4x_khz (1608000: the top at render.scale 4), cpugov.memory (on), cpugov.dir ($BANANADS_DATA/cpugov),
++// cpugov.log (off: a line per window).
+ #include "cpugov.h"
+ 
+ #include <dirent.h>
+@@ -87,6 +88,10 @@ static const int BAD_FOR_S = 1800, BAD_MAX_S = 7 * 86400, FORGIVE_MS = 120000, M
+ static const int MAXT = 64, NF = 24;
+ 
+ static int freqs[NF], nf, cur, fmin_, fmax_, hwmax_, before_ = -1;
++// cpugov.cap_4x_khz (1608000; 0: none): at render.scale 4 the highest clock cpugov may use, whatever max_khz and
++// max_soft say. The handhelds' kernel thermal cap (70 C on the RG DS Plus) trips at 4x after ~36 s at 1992 MHz and
++// after ~77 s at 1608 MHz, and 1608 MHz costs 1.5% of the frame rate at 4x (1416 MHz: 13%), so the top is held there
++static int cap_khz = 0;
+ static long long bad_until[NF], now_ns;
+ static int strikes[NF], proof_ms[NF];
+ static int retry_ms;  // clean time at the current clock while the clock just below it is banned (the retry below)
+@@ -148,6 +153,13 @@ static int fit_to(double khz, int top) {
+         if (freqs[i] >= fmin_ && freqs[i] <= top && freqs[i] >= khz) return freqs[i];
+     return top;
+ }
++// the highest available clock at or under khz (khz itself when there is none: the kernel clamps it)
++static int snap_down(int khz) {
++    int best = 0;
++    for (int i = 0; i < nf; i++)
++        if (freqs[i] <= khz && freqs[i] > best) best = freqs[i];
++    return best ? best : khz;
++}
+ static int step_up(int khz) { return fit_to(khz + 1, soft_max ? hwmax_ : fmax_); }
+ static int idx(int khz) {
+     for (int i = 0; i < nf; i++)
+@@ -498,6 +510,13 @@ void cpugov_start(const Config& cfg, GovFeed* feed) {
+         return;
+     }
+     if (hwmax_ < fmax_) hwmax_ = fmax_;
++    // cpugov.cap_4x_khz (1608000; 0: none): at render.scale 4 the highest clock, whatever max_khz and max_soft say
++    const int cap4 = (int)cfg.num("cpugov.cap_4x_khz", 1608000);
++    cap_khz = feed->scale >= 4 && cap4 > 0 ? snap_down(cap4) : 0;
++    if (cap_khz > 0) {
++        if (fmax_ > cap_khz) fmax_ = cap_khz;
++        if (hwmax_ > cap_khz) hwmax_ = cap_khz;
++    }
+     soft_max = cfg.flag("cpugov.max_soft", false) && fmax_ < hwmax_;
+     // the memory: per game (the ROM's file name) and scale
+     const char* data = getenv("BANANADS_DATA");
+@@ -517,6 +536,8 @@ void cpugov_start(const Config& cfg, GovFeed* feed) {
+     }
+     Log(LogLevel::Info, "[cpugov] on: %d..%d MHz%s, down a step after %d s without a late frame\n", fmin_ / 1000,
+         fmax_ / 1000, soft_max ? " (soft: higher while the game can't keep up)" : "", DOWN_AFTER * window_ms / 1000);
++    if (cap_khz > 0)
++        Log(LogLevel::Info, "[cpugov] at %dx the top is %d MHz (cpugov.cap_4x_khz)\n", feed->scale, cap_khz / 1000);
+     if (!soft_max && cur > fmax_ && wr_int(pol("scaling_max_freq").c_str(), fmax_) == 0) cur = fmax_;
+     feed_ = feed;
+     gov_on = true;
+diff --git a/bananads/tests/cpugov_test.cpp b/bananads/tests/cpugov_test.cpp
+index 0ba7832..094a25d 100644
+--- a/bananads/tests/cpugov_test.cpp
++++ b/bananads/tests/cpugov_test.cpp
+@@ -44,6 +44,10 @@ static long long mono_ns() {  // (busy for that long: a thread's CPU clock would
+     return t.tv_sec * 1000000000LL + t.tv_nsec;
+ }
+ 
++// the highest clock the governor set while a session tracked it (see session())
++static std::atomic<bool> khz_track{false};
++static std::atomic<long> khz_top{0};
++
+ // the game: its frames on this thread, paced as the KMS frontend's emulator thread
+ static void game(const std::string& pol, GovFeed& feed, std::atomic<bool>& run) {
+     pthread_setname_np(pthread_self(), "bds-emu");
+@@ -51,7 +55,14 @@ static void game(const std::string& pol, GovFeed& feed, std::atomic<bool>& run)
+     bool heavy = true;
+     long khz = 1992000;
+     while (run) {
+-        if (long k = khz_now(pol); k > 0) khz = k;  // (0: read while the governor rewrote it)
++        const bool track = khz_track.load(std::memory_order_relaxed);  // (read before the clock: a clock read before
++        if (long k = khz_now(pol); k > 0) {                          //  the session started tracking isn't counted)
++            khz = k;  // (0: read while the governor rewrote it)
++            if (track) {
++                long m = khz_top.load(std::memory_order_relaxed);
++                while (k > m && !khz_top.compare_exchange_weak(m, k)) {}
++            }
++        }
+         const double ms = (heavy ? 7 + 12 * 1104000.0 / khz : 5 + 7 * 1104000.0 / khz) / 2;
+         const long long end = mono_ns() + (long long)(ms * 1e6);
+         while (mono_ns() < end) {}
+@@ -61,29 +72,36 @@ static void game(const std::string& pol, GovFeed& feed, std::atomic<bool>& run)
+     }
+ }
+ 
+-// one game session of `seconds` from the top clock: the clock it ended at, and the frames late in its last `quiet` s
+-struct Result { long khz, late; };
+-static Result session(const std::string& dir, const std::string& pol, long min_khz, double seconds, double quiet) {
++// one game session of `seconds` from the top clock: the clock it ended at, the highest clock it set, and the frames
++// late in its last `quiet` s
++struct Result { long khz, late, top; };
++// scale: the game's render scale (feed.scale); cap: cpugov.cap_4x_khz (-1: the setting's default)
++static Result session(const std::string& dir, const std::string& pol, long min_khz, double seconds, double quiet,
++                      int scale = 2, long cap = -1) {
+     put(pol + "scaling_max_freq", "1992000");
+     Config cfg;
+     cfg.set("cpugov.sysfs", pol);
+     cfg.set("cpugov.window_ms", "125");
+     cfg.set("cpugov.dir", dir + "/memory");
+     cfg.set("cpugov.min_khz", std::to_string(min_khz));
++    if (cap >= 0) cfg.set("cpugov.cap_4x_khz", std::to_string(cap));
+     GovFeed feed;
+-    feed.scale = 2;
++    feed.scale = scale;
+     std::atomic<bool> run{true};
+     std::thread th([&] { game(pol, feed, run); });
+     cpugov_start(cfg, &feed);
++    khz_top = 0;  // (the clock it starts at is set by cpugov_start itself, before this)
++    khz_track = true;
+     std::this_thread::sleep_for(std::chrono::duration<double>(seconds - quiet));
+     const long before = feed.late;
+     std::this_thread::sleep_for(std::chrono::duration<double>(quiet));
+-    const Result r{khz_now(pol), feed.late - before};
++    const Result r{khz_now(pol), feed.late - before, khz_top.load()};
++    khz_track = false;
+     cpugov_stop();
+     run = false;
+     th.join();
+-    fprintf(stderr, "[test] min %ld MHz: at %ld MHz after %.1f s, %ld late in the last %.1f s\n", min_khz / 1000,
+-            r.khz / 1000, seconds, r.late, quiet);
++    fprintf(stderr, "[test] %dx, min %ld MHz: at %ld MHz after %.1f s (top %ld), %ld late in the last %.1f s\n", scale,
++            min_khz / 1000, r.khz / 1000, seconds, r.top / 1000, r.late, quiet);
+     CHECK(khz_now(pol) == 1992000);  // put back on exit
+     return r;
+ }
+@@ -117,6 +135,20 @@ int main(int argc, char** argv) {
+     CHECK(r.khz == 1104000);
+     CHECK(r.late == 0);
+ 
++    // at render.scale 4 the top is 1608 MHz (cpugov.cap_4x_khz's default), whatever the game needs: the clock never
++    // goes above it, and it steps down from there to the floor as before
++    remove((dir + "/memory/" + argv[argc - 1] + ".4x").c_str());
++    r = session(dir, pol, 1104000, 26, 4, 4);
++    CHECK(r.top == 1608000);
++    CHECK(r.khz == 1104000);
++    CHECK(r.late == 0);
++    // an explicit cap holds too, and at 2x the cap doesn't apply
++    r = session(dir, pol, 1104000, 26, 4, 4, 1416000);
++    CHECK(r.top == 1416000);
++    CHECK(r.khz == 1104000);
++    r = session(dir, pol, 1104000, 26, 4, 2, 1416000);
++    CHECK(r.top == 1992000);
++
+     if (fails) {
+         fprintf(stderr, "%d governor checks failed\n", fails);
+         return 1;

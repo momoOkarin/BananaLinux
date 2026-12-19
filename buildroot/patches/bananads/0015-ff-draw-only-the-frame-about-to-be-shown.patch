@@ -1,0 +1,609 @@
+diff --git a/bananads/CMakeLists.txt b/bananads/CMakeLists.txt
+index 7c9eed3..606d493 100644
+--- a/bananads/CMakeLists.txt
++++ b/bananads/CMakeLists.txt
+@@ -315,6 +315,11 @@ add_executable(bananads-pacephase-test tests/pacephase_test.cpp)
+ target_include_directories(bananads-pacephase-test PRIVATE src)
+ add_test(NAME pacephase COMMAND bananads-pacephase-test)
+ 
++# Which frames fast-forward draws (src/ffdraw.h, kms.ff_draw).
++add_executable(bananads-ffdraw-test tests/ffdraw_test.cpp)
++target_include_directories(bananads-ffdraw-test PRIVATE src)
++add_test(NAME ffdraw COMMAND bananads-ffdraw-test)
++
+ # The companion overlay's presenter against a painter made with bovl.c (tests/compoverlay_test.cpp).
+ add_executable(bananads-compoverlay-test tests/compoverlay_test.cpp src/compoverlay.cpp src/third_party/bcomp/bovl.c)
+ target_include_directories(bananads-compoverlay-test PRIVATE src)
+diff --git a/bananads/docs/SETTINGS.md b/bananads/docs/SETTINGS.md
+index 131f7aa..4e74190 100644
+--- a/bananads/docs/SETTINGS.md
++++ b/bananads/docs/SETTINGS.md
+@@ -164,6 +164,7 @@ key can also come from the environment as `BANANADS_<KEY>` (dots become undersco
+ | `kms.pace_phase` | `on` | with a shader drawing every frame (`kms.shader`) and `kms.pace=display` (not `kms.lowlat`, which aims its own): where in the refresh the emulator's frames run. The GPU's pass for a frame starts at the flip that takes it off the queue and reads and writes ~10 MB (~7 ms of the refresh at 3x on the RG DS Plus); the emulator's frames are timed at the panels' rate by a timer of their own, so where the first one happened to start decided, for the whole game, whether every frame (and the 2D thread's lines) ran during that pass, waiting on memory the GPU kept busy. `on`: once a second the frames' schedule is checked against the top panel's vblank and moved (when over 1 ms off) so a frame is done 3 ms before a vblank, by the 90th percentile of the last 120 frames' times: a frame that fits the refresh after the pass then runs while the GPU is idle, and the pass never overlaps a frame's end. A move starts one frame up to half a refresh sooner or later. A `[kms] pace phase` line says where. Same pictures and sound; `off`: as before (results: see the commit) |
+ | `kms.rt` | `on` | the presenter (the thread that commits the frames) at `SCHED_FIFO` 5, below the sound thread, as SuperDrastic's: a late wake-up finds the last flip still pending and the frame waits a refresh |
+ | `kms.stats` | `0` | every this many frames shown, log the rate of new frames on the panels, the frames emulated per second, the refreshes that showed no new frame and the frames dropped |
++| `kms.ff_draw` | `refresh` | which frames fast-forward draws (src/ffdraw.h). `refresh`: only the frame about to be shown, at most one a refresh; `half`: one every two refreshes; `every`: every frame, as before. The frames in between are emulated with their 2D lines and their 3D picture left alone: the 2D thread has nothing to do, Gengis starts no frame, and the next drawn frame brings both up to date from memory as it is then, so what is shown is the frame that is shown, only drawn less often. A frame is always drawn when something reads its picture back: the first one, a savestate, the in-game menu, a change of the output format, and while the game has a display capture running or armed; a savestate's picture is the last frame drawn, which may be a refresh old. Needs the Banana 2D engine and Gengis (with another renderer every frame is drawn, with a log line). The emulation, the sound and the saves are the same either way |
+ | `kms.rgb565` | `auto` | (2026-11-01: `auto` = render.scale 3 and 4, also with `kms.grid_cpu`'s grid at 4x (NEON grid writers to RGB565, its colours to 5/6/5 bits); `on` adds 2x, where it measured neutral; all checked exact by render.2d_verify and the self-test) at render.scale 4, with the frames drawn straight into the scanout buffers (the Banana 2D engine, the plane scaling), no shader on and no run-ahead: the frames are RGB565 (16-bit) scanout buffers instead of XRGB8888, half the bytes for the 2D thread to write and the display to read (4x is memory-bandwidth bound). The 4x NEON writers pack the 6-bit channels directly (red/blue truncated to 5 bits, green whole): every 2D pixel keeps its DS colour exactly (the DS's 2D red/blue are 5-bit); only the 3D layer's and master brightness's odd red/blue levels lose their lowest bit (-4/255). Checked when it turns on (log `[2d] kms.rgb565: the RGB565 writers agree ...`, else 32-bit) and, with `render.2d_verify`, on every line (`[2d-verify] rgb565`). A shader chosen in the menu switches the frames back to 32-bit between frames (and to RGB565 again at None). Screenshots, the menu's picture, save-state pictures and the overlay convert. `auto` and `on`: the same; `off`: 32-bit always. Emulation (the sound tap) unchanged |
+ | `kms.shader_fast` | `on` | with `kms.shader=ds-grid-2x` on a 4x panel (the RG DS Plus's 1024x768): a built-in faster twin of the shader (src/shader.c: no per-pixel scale/letterbox/cell arithmetic, GL_NEAREST fetch, constants folded) draws instead, but only after a self-test at the first frame drew a test picture (every 8-bit level of every channel at every cell position) through the file's shader and the twin and compared the read-back byte for byte; the log says which twin passed, or that none did (then the file's shader draws). `off`: the file's shader always |
+ | `kms.shader_clear` | `on` | with a shader: clear each panel's output buffer before the shader's quad, so the GPU (tile-based) doesn't read the buffer's old contents back first. Same picture (the quad covers every pixel, no blending) |
+diff --git a/bananads/gpu2d/GPU_Banana.cpp b/bananads/gpu2d/GPU_Banana.cpp
+index b4d9d32..6e0acc6 100644
+--- a/bananads/gpu2d/GPU_Banana.cpp
++++ b/bananads/gpu2d/GPU_Banana.cpp
+@@ -1304,6 +1304,12 @@ static const u16* DisplaySource(melonDS::GPU& gpu, u32 line)
+ 
+ void BananaRenderer::DrawScanline(u32 line)
+ {
++    // kms.ff_draw: a frame that isn't drawn: no snapshot, no copy log, no job. The engines' copies of VRAM,
++    // palettes and OAM keep what they had and GPU's dirty sets keep what changed; the next drawn frame's first
++    // line derives them all at once. Nothing is pending here: every scanline that prepared a merged job is
++    // followed by its sprite line in the same HBlank
++    if (!DrawFrame)
++        return;
+     if (!Thread2D)
+     {
+         DrawScanlineInPlace(line);
+@@ -1518,6 +1524,10 @@ void BananaRenderer::DrawScanlineInPlace(u32 line)
+ 
+ void BananaRenderer::DrawSprites(u32 line)
+ {
++    // kms.ff_draw: a frame that isn't drawn, but the sprite line of the next frame's line 0 is still prepared:
++    // it is drawn from the memory as it is at this frame's end, whichever frame is the next one drawn
++    if (!DrawFrame && line != 0)
++        return;
+     if (!Thread2D)
+     {
+         SoftRenderer::DrawSprites(line);
+@@ -2155,10 +2165,15 @@ void BananaRenderer::SwapBuffers()
+         Drain2D();  // the frame's lines are all in the back buffer (or SetOutput's)
+         FencePrev = FenceCur = LocalHead;
+     }
+-    Front[0] = Out[0];
+-    Front[1] = Out[1];
+-    Front16 = Out16;
+-    SoftRenderer::SwapBuffers();
++    // kms.ff_draw: a frame that wasn't drawn doesn't become the front one: the last drawn frame stays what
++    // GetFramebuffers, a savestate's picture and a copied frame read
++    if (DrawFrame)
++    {
++        Front[0] = Out[0];
++        Front[1] = Out[1];
++        Front16 = Out16;
++        SoftRenderer::SwapBuffers();
++    }
+ }
+ 
+ void BananaRenderer::Reset()
+diff --git a/bananads/gpu2d/GPU_Banana.h b/bananads/gpu2d/GPU_Banana.h
+index 0c91db6..fed12a3 100644
+--- a/bananads/gpu2d/GPU_Banana.h
++++ b/bananads/gpu2d/GPU_Banana.h
+@@ -68,6 +68,10 @@ public:
+     // the emulator's thread waits only for the frame before's jobs (the buffers the next frame writes); whoever reads
+     // a frame's pictures waits for its fence first (FrameFence after run_frame; GetFramebuffers waits by itself).
+     void SetLazyFrames(bool on) { Drain2D(); LazyFrames = on; }
++    // kms.ff_draw: the next frame is drawn (true) or run with its lines and sprites left alone (false:
++    // fast-forward's frames in between; the 2D thread has nothing to do, GPU's dirty sets keep what changed and
++    // the next drawn frame's first line brings the engines' copies up to date). Between frames
++    void SetDrawFrame(bool on) { DrawFrame = on; }
+     // kms.grid_cpu (GPU2D_Banana.h BananaSetGrid4): changed with the 2D thread drained, between frames
+     // (render.2d_out_skip: every slot's rows were written with the old grid: all drawn again)
+     void SetGrid4(const unsigned char (*lut)[256]) { Drain2D(); BananaSetGrid4(lut); Recalc16(); OutputTouchedAll(); }
+@@ -298,6 +302,7 @@ private:
+     ProducerLine PLine;
+     ConsumerLine CLine;
+     bool LazyFrames = false;
++    bool DrawFrame = true;   // kms.ff_draw: this frame's lines and sprites are drawn
+     u32 FenceCur = 0, FencePrev = 0;  // Head at the last two frames' ends (render.2d_lazy)
+     u32 Kicked = 0;             // Head at the last wakeup
+     std::mutex M;
+diff --git a/bananads/src/emu.cpp b/bananads/src/emu.cpp
+index 0dfcfad..52817cd 100644
+--- a/bananads/src/emu.cpp
++++ b/bananads/src/emu.cpp
+@@ -1244,6 +1244,7 @@ bool Emu::load_rom(const std::string& path) {
+         // render.edge_marking, render.fog: off leaves the effect out even where the game turns it on (outlines
+         // round 3D models; distance fog)
+         GengisRenderer3D::SetEffects(cfg_.flag("render.edge_marking", true), cfg_.flag("render.fog", true));
++        gengis_ = true;
+ #ifdef BANANADS_2D
+         if (banana2d) {
+             nds_->SetRenderer(std::make_unique<GengisBananaRenderer>(*nds_, threads, defer, scale));
+@@ -1541,6 +1542,35 @@ bool Emu::set_lazy_2d(bool on) {
+     return false;
+ #endif
+ }
++
++bool Emu::set_draw_frame(bool on) {
++#ifdef BANANADS_2D
++    if (!banana_) return false;
++    banana_->SetDrawFrame(on);
++    return true;
++#else
++    (void)on;
++    return false;
++#endif
++}
++
++bool Emu::set_lazy_3d(bool on) {
++#if defined(BANANADS_2D) && defined(BANANADS_GENGIS)
++    if (!banana_ || !gengis_) return false;
++    GengisRenderer3D::LazyStart = on;
++    return true;
++#else
++    (void)on;
++    return false;
++#endif
++}
++
++bool Emu::capture_pending() const {
++    // (CaptureEnable is set from CaptureCnt's bit 31 at VCount 0 and cleared at 192: the bit covers a frame that
++    // is about to start capturing)
++    return nds_ && (nds_->GPU.CaptureEnable || (nds_->GPU.CaptureCnt & (1u << 31)));
++}
++
+ bool Emu::frame_fence(uint32_t& fence) const {
+ #ifdef BANANADS_2D
+     return banana_ && banana_->FrameFence(fence);
+diff --git a/bananads/src/emu.h b/bananads/src/emu.h
+index 01f2208..ed85e38 100644
+--- a/bananads/src/emu.h
++++ b/bananads/src/emu.h
+@@ -80,6 +80,15 @@ public:
+     // thread after it returns. frame_fence() right after run_frame(), then wait_frame(fence) (any thread) before
+     // reading the pictures drawn into draw_into's buffers; false: nothing to wait for
+     bool set_lazy_2d(bool on);
++    // kms.ff_draw: fast-forward draws only the frame about to be shown. set_draw_frame(false) runs a frame without
++    // drawing its 2D lines (the next drawn frame brings the engines' copies up to date); set_lazy_3d(true) starts
++    // a 3D frame only when a line asks for it, so a frame that isn't drawn costs no 3D at all. False: this
++    // renderer can't (melonDS's own 2D renderer draws every frame). Between frames, emulator's thread
++    bool set_draw_frame(bool on);
++    bool set_lazy_3d(bool on);
++    // a display capture is running or armed: the game reads the frame's lines back into its VRAM, so every frame
++    // has to be drawn
++    bool capture_pending() const;
+     // kms.grid_cpu: the LCD grid table for the Banana 2D engine's 4x output (null: off); between frames, emulator's thread
+     bool set_grid4(const unsigned char (*lut)[256]);
+     // kms.rgb565: draw_into's buffers take RGB565 pixels (rows of 2 bytes) from the next frame on; true when they will
+@@ -186,6 +195,7 @@ private:
+     bool local_ = false;
+     int scale_ = 1;
+     melonDS::BananaRenderer* banana_ = nullptr;  // the renderer, when it's the Banana 2D engine's
++    bool gengis_ = false;  // the 3D renderer is Gengis (render.renderer=gengis)
+     std::unique_ptr<uint8_t[]> save_copy_;
+     uint32_t save_len_ = 0;
+     uint64_t save_dirty_us_ = 0;  // when the game last wrote its save; 0 = written out
+diff --git a/bananads/src/ffdraw.h b/bananads/src/ffdraw.h
+new file mode 100644
+index 0000000..190b934
+--- /dev/null
++++ b/bananads/src/ffdraw.h
+@@ -0,0 +1,43 @@
++// kms.ff_draw: which frames fast-forward draws. While fast-forwarding the emulator runs n frames for every one the
++// panels could show, and drawing each of them costs what drawing at normal speed costs (at 3x/4x the render threads,
++// not the emulator's thread, are what a frame waits for): only the frame that is about to be shown is drawn, at most
++// one a refresh (the default), one every two refreshes, or every frame as before. The frames in between are emulated
++// with their memory changes kept: the 2D engine's copies and the 3D layer's picture are brought up to date by the
++// next drawn frame (Emu::set_draw_frame), which draws from memory as it is then. A frame is always drawn when
++// something reads it back: a display capture, a savestate, the in-game menu.
++#pragma once
++#include <string>
++
++namespace bananads {
++
++enum class FfDraw { Every, Refresh, Half };
++
++// the setting's text: "every" (as before), "refresh" (the default), "half"; anything else is Refresh
++inline FfDraw ff_draw_of(const std::string& v) {
++    if (v == "every") return FfDraw::Every;
++    if (v == "half") return FfDraw::Half;
++    return FfDraw::Refresh;
++}
++
++// How long after the last drawn frame the next one may be drawn, in microseconds of the panels' refresh: 0 for every
++// frame. Refresh is nine tenths of one, so a frame that takes a third of a refresh (3x) or half of one (2x) is drawn
++// every third or every second frame instead of beating between two and three of them.
++inline long long ff_draw_every_us(FfDraw mode, double period_us) {
++    switch (mode) {
++        case FfDraw::Every: return 0;
++        case FfDraw::Half: return (long long)(period_us * 1.8);
++        default: return (long long)(period_us * 0.9);
++    }
++}
++
++// The frame about to run is drawn or not. `ff`: fast-forward is on; `last_draw_us`: when the last frame was drawn
++// (0: none yet); `force`: something reads this frame's picture (a savestate, the menu, another output format);
++// `capture`: the game has a display capture running or armed, which reads the frame's lines back into its VRAM.
++inline bool ff_draw_frame(FfDraw mode, bool ff, long long now_us, long long last_draw_us, long long every_us,
++                          bool force, bool capture) {
++    if (!ff || mode == FfDraw::Every || every_us <= 0) return true;
++    if (force || capture || last_draw_us == 0) return true;
++    return now_us - last_draw_us >= every_us;
++}
++
++}  // namespace bananads
+diff --git a/bananads/src/frontend_kms.cpp b/bananads/src/frontend_kms.cpp
+index 56dc643..cc4b39a 100644
+--- a/bananads/src/frontend_kms.cpp
++++ b/bananads/src/frontend_kms.cpp
+@@ -66,6 +66,7 @@
+ 
+ #include "Platform.h"
+ #include "cpugov.h"
++#include "ffdraw.h"
+ #include "ffspeed.h"
+ #include "frontend.h"
+ #ifdef BANANADS_GENGIS
+@@ -331,6 +332,7 @@ struct Display {
+     Trace* tr(int s) { return trace.empty() ? nullptr : &trace[seq[s] % trace.size()]; }
+     // statistics (kms.stats, the governor)
+     std::atomic<long> made{0}, dropped{0}, shown{0};
++    std::atomic<long> undrawn{0};   // kms.ff_draw: frames emulated without drawing (fast-forward)
+     long repeats = 0;
+     long long last_flip = 0;
+ 
+@@ -2031,6 +2033,19 @@ int run_kms(Emu& emu, const Config& cfg) {
+         dp.close();
+         return 1;
+     }
++    // kms.ff_draw (refresh|half|every): which frames fast-forward draws (src/ffdraw.h): only the frame about to be
++    // shown, at most one a refresh (the default), one every two refreshes, or every frame as before. It needs the
++    // Banana 2D engine (and Gengis for the 3D); with another renderer every frame is drawn
++    const FfDraw ff_draw_mode = ff_draw_of(cfg.str("kms.ff_draw", "refresh"));
++    const long long ff_draw_us = ff_draw_every_us(ff_draw_mode, dp.period_us);
++    const bool ff_draw_can = ff_draw_mode != FfDraw::Every && emu.set_draw_frame(true);
++    const bool ff_lazy_3d = ff_draw_can && emu.set_lazy_3d(false);
++    if (ff_draw_can) {
++        Log(LogLevel::Info, "[kms] ff_draw: fast-forward draws %s%s\n",
++            ff_draw_mode == FfDraw::Half ? "one frame every two refreshes" : "one frame a refresh",
++            ff_lazy_3d ? "" : " (the 3D picture of every frame is still drawn: not Gengis)");
++    } else if (ff_draw_mode != FfDraw::Every)
++        Log(LogLevel::Info, "[kms] ff_draw: not with this renderer: every frame is drawn\n");
+     if (lowlat) {
+         dp.lowlat = true;
+         if (long m = cfg.num("kms.lowlat_margin_us", 0); m > 0) dp.margin_us = dp.margin_base = (double)m;
+@@ -2298,6 +2313,8 @@ int run_kms(Emu& emu, const Config& cfg) {
+         if (pace_display) emu.set_audio_rate(48000.0 * dp.period_us * 1000.0 / 16715180.0);
+         Pacer pace(feed, period);
+         int touched = -1, ff = 0;
++        long long ff_last_draw = 0;  // kms.ff_draw: when the last frame was drawn (0: none yet)
++        bool ff_force = false;       // ...and that the next one must be drawn (a savestate, a format change, the menu)
+         long long ff_frame_us = 0;  // kms.ff_sound: the last frame's start while fast-forwarding
+         double ff_ema = 0.0;        // ... and the speed its frames run at (1: 60 a second), smoothed
+         long emu_frames = 0;
+@@ -2341,11 +2358,13 @@ int run_kms(Emu& emu, const Config& cfg) {
+                 pcv.wait(l, [&] { return !pause_req.load() || !run.load(); });
+                 paused = false;
+                 aim = 0;  // (kms.lowlat: aimed again from now, not from before the menu)
++                ff_force = true;  // (kms.ff_draw: the frame after the menu is drawn)
+                 continue;
+             }
+             // F + R / F + L: a pop-up once the state is written or read, as the menu's own say it
+             if (int s = in_save.exchange(0)) {
+                 cpugov_boost(3000);
++                ff_force = true;  // (kms.ff_draw: the frame after a savestate is drawn; its picture is the last drawn one)
+                 char l1[64];
+                 if (emu.save_state(s)) snprintf(l1, sizeof l1, "Saved to slot %d", s);
+                 else snprintf(l1, sizeof l1, "Couldn't save");
+@@ -2353,6 +2372,7 @@ int run_kms(Emu& emu, const Config& cfg) {
+             }
+             if (int s = in_load.exchange(0)) {
+                 cpugov_boost(3000);
++                ff_force = true;  // (kms.ff_draw: the loaded state's frame is drawn)
+                 char l1[64], l2[64];
+                 if (emu.load_state(s)) {
+                     snprintf(l1, sizeof l1, "Loaded slot %d", s);
+@@ -2367,6 +2387,7 @@ int run_kms(Emu& emu, const Config& cfg) {
+                 ff = f;
+                 ff_frame_us = 0, ff_ema = 0.0;
+                 pace.set_speed(ff ? ff : 1);  // (Max: 99 times as often, i.e. no wait at all in practice)
++                if (ff_lazy_3d) emu.set_lazy_3d(ff != 0);  // (kms.ff_draw: 3D frames start when a line asks for them)
+ #ifdef BANANADS_ALSA
+                 // (muted first when fast-forward starts: the sound thread never sees the speed on before the mute)
+                 if (ff) {
+@@ -2384,6 +2405,7 @@ int run_kms(Emu& emu, const Config& cfg) {
+                 for (const KmsPress& p : script) {
+                     if (emu_frames >= p.at && emu_frames < p.at + p.len) keys |= p.keys;
+                     if (p.save && emu_frames == p.at) {
++                        ff_force = true;  // (kms.ff_draw)
+                         const bool ok = emu.save_state(p.save);
+                         Log(LogLevel::Info, "[kms] kms.input: frame %ld state %s slot %d\n", emu_frames, ok ? "saved to" : "NOT saved to", p.save);
+                     }
+@@ -2405,6 +2427,7 @@ int run_kms(Emu& emu, const Config& cfg) {
+             }
+             if (const int g = dp.grid_req.exchange(-1); g >= 0) {
+                 grid_now = emu.set_grid4(g ? dp.grid_lut : nullptr) && g && melonDS::BananaGrid4On();
++                ff_force = true;  // (kms.ff_draw: the frame with the new grid is drawn)
+                 Log(LogLevel::Info, "[kms] grid in the 2D engine: %s\n", grid_now ? "on (its NEON writers checked against the tables)" :
+                     g ? "NOT on (check failed): the GPU pass draws it" : "off");
+             }
+@@ -2419,11 +2442,9 @@ int run_kms(Emu& emu, const Config& cfg) {
+                     asked16 = false;
+                 }
+                 on16 = emu.set_rgb565(asked16);
++                ff_force = true;  // (kms.ff_draw: the frame in the new format is drawn)
+                 Log(LogLevel::Info, "[kms] rgb565: %s\n", on16 ? "on" : asked16 ? "NOT on (the 2D engine can't here): 32-bit" : "off (a shader)");
+             }
+-            const int s = dp.take();
+-            dp.gridded[s] = grid_now;
+-            dp.is16[s] = on16;
+             const auto work0 = std::chrono::steady_clock::now();  // (cpugov.tail: the frame's work, to its publish)
+             const long long t_start = now_us();
+ #ifdef BANANADS_ALSA
+@@ -2442,6 +2463,30 @@ int run_kms(Emu& emu, const Config& cfg) {
+                 ff_frame_us = t_start;
+             }
+ #endif
++            // kms.ff_draw: fast-forward draws only the frame that is about to be shown (src/ffdraw.h). A frame is
++            // always drawn when something reads its picture back: the first one, a savestate, the menu, a format
++            // change, and while the game has a display capture running or armed
++            const bool draw = !ff_draw_can || ff_draw_frame(ff_draw_mode, ff != 0, t_start, ff_last_draw, ff_draw_us,
++                                                          ff_force, emu.capture_pending());
++            if (!draw) {
++                // emulated with its 2D lines and its 3D picture left alone, and nothing published: the panels keep
++                // the last drawn frame until the next one. The sound, the saves, the achievements and the
++                // companion see the frame as they always do
++                emu.set_draw_frame(false);
++                emu_frames++;
++                emu.run_frame();
++                emu.set_draw_frame(true);
++                ra_frame();
++                companion_frame((uint64_t)emu_frames);
++                dp.undrawn++;
++                pace.wait();
++                continue;
++            }
++            ff_last_draw = t_start;
++            ff_force = false;
++            const int s = dp.take();
++            dp.gridded[s] = grid_now;
++            dp.is16[s] = on16;
+             bool ahead = ra_n && !ff && t_start >= ra_off_until && emu_frames > 60 && emu.runahead_ok();
+             if (ahead && ra_plain * (1 + ra_n) + ra_snap > dp.period_us * 0.00085) {
+                 // (predicted not to fit: not tried; looked at again in 2 s)
+@@ -2689,7 +2734,7 @@ int run_kms(Emu& emu, const Config& cfg) {
+         }
+     };
+     std::vector<pollfd> pfd;
+-    long shown_mark = 0, made_mark = 0, drop_mark = 0, rep_mark = 0;
++    long shown_mark = 0, made_mark = 0, drop_mark = 0, rep_mark = 0, undrawn_mark = 0;
+     long long since = now_us();
+     long fps_mark = 0, swaps_mark = 0;
+     long long fps_since = since;
+@@ -2740,7 +2785,7 @@ int run_kms(Emu& emu, const Config& cfg) {
+             }
+         }
+         dp.commit_next();
+-        feed.frames = dp.made.load();
++        feed.frames = dp.made.load() + dp.undrawn.load();   // (kms.ff_draw: the frames emulated, drawn or not)
+         feed.repeats = dp.repeats;  // (cpugov.repeats; flipped() counts them on this thread)
+ 
+         for (size_t i = 2; i < 2 + devs.size(); i++) {
+@@ -2869,7 +2914,7 @@ int run_kms(Emu& emu, const Config& cfg) {
+         // the FPS counter (kms.fps, or the menu's; always while fast-forwarding): the frames emulated a second, twice
+         // a second
+         if (const long long t = now_us(); t - fps_since >= 500000) {
+-            const long m = dp.made.load(), g = emu.swaps3d();
++            const long m = dp.made.load() + dp.undrawn.load(), g = emu.swaps3d();
+             if (g_opts.fps || g_ff.load()) {
+                 bmenu_fps((int)((m - fps_mark) * 10000000LL / (t - fps_since)), g_ff.load());
+                 // the game's own frames (#37): with no 3D in this half second, the emulator's rate is the game's
+@@ -2909,9 +2954,12 @@ int run_kms(Emu& emu, const Config& cfg) {
+                 Lock l(dp.mu);
+                 rep = dp.repeats;
+             }
++            const long undrawn = dp.undrawn - undrawn_mark, emulated = dp.made - made_mark + undrawn;
+             Log(LogLevel::Info, "[kms] %ld frames shown in %.2f s (%.2f/s), %.2f emulated/s: %ld refreshes without a new frame, %ld dropped\n",
+-                s - shown_mark, sec, (s - shown_mark) / sec, (dp.made - made_mark) / sec, rep - rep_mark,
++                s - shown_mark, sec, (s - shown_mark) / sec, emulated / sec, rep - rep_mark,
+                 dp.dropped - drop_mark);
++            if (undrawn) Log(LogLevel::Info, "[kms] ff_draw: %ld of those %ld frames were not drawn\n", undrawn, emulated);
++            undrawn_mark = dp.undrawn;
+             if (dp.shader_n)
+                 Log(LogLevel::Info, "[kms] shader: %.1f ms a frame on average, %.1f at most\n",
+                     dp.shader_us / 1000.0 / dp.shader_n, dp.shader_max_us / 1000.0);
+diff --git a/bananads/src/gengis_renderer.cpp b/bananads/src/gengis_renderer.cpp
+index b1f84ba..85cda51 100644
+--- a/bananads/src/gengis_renderer.cpp
++++ b/bananads/src/gengis_renderer.cpp
+@@ -79,6 +79,8 @@ GengisRenderer3D::~GengisRenderer3D() {
+ 
+ void GengisRenderer3D::Reset() {
+     WaitAll();
++    Pending = false;  // (kms.ff_draw: a picture nothing asked for; what it was to be drawn from is gone)
++    Skipped = true;   // (the next one is drawn whatever GPU3D says)
+     Textures.clear();
+     Stale.clear();
+     StaleBytes = 0;
+@@ -490,6 +492,7 @@ int GengisRenderer3D::TexInval = 1;
+ int GengisRenderer3D::Zva = 1;
+ int GengisRenderer3D::Trim = 1;
+ int GengisRenderer3D::Reuse = 1;
++bool GengisRenderer3D::LazyStart = false;
+ 
+ 
+ void GengisRenderer3D::RenderBin(unsigned b, uint32_t* dst) {   // (b: a work unit, a frame bin unless Sub > 1)
+@@ -676,6 +679,24 @@ void GengisRenderer3D::WaitAll() {
+ 
+ void GengisRenderer3D::RenderFrame() {
+     if (Stats) StFrames++;
++    if (LazyStart) {
++        // kms.ff_draw (fast-forward): this frame's picture belongs to the next frame's lines. It is drawn when
++        // one of them asks for it (StartPending), from the memory as it is then, and dropped when the next frame
++        // comes and none did. A dropped picture leaves GPU3D's identical-frame short cut comparing with a frame
++        // that was never drawn: the next one is drawn whatever it says
++        if (Pending) Skipped = true;
++        Pending = true;
++        return;
++    }
++    if (Pending) Skipped = true;  // (a picture nothing asked for, replaced by this one)
++    StartPending();
++}
++
++// The frame RenderFrame() announced: its polygons and textures converted and its bins drawn, from the memory as
++// it is now. RenderFrame() itself, or (kms.ff_draw) the first line of the frame the picture belongs to. The
++// emulator's thread, before VBlank (GPU3D::VBlank swaps the polygon lists and latches the next frame's registers)
++void GengisRenderer3D::StartPending() {
++    Pending = false;
+     const uint64_t w0 = Stats ? MonoNs() : 0;
+     WaitAll();  // the last frame's bins read VRAM and the polygons: done before either changes
+     if (Stats) StWaitNs += MonoNs() - w0;
+@@ -725,7 +746,8 @@ void GengisRenderer3D::RenderFrame() {
+             Platform::Log(Platform::LogLevel::Info, "[gengis] optab mode %d\n", m);
+         }
+     }
+-    if (!(textureChanged || texPalChanged) && GPU3D.RenderFrameIdentical) return;  // the lines are the last frame's
++    if (!Skipped && !(textureChanged || texPalChanged) && GPU3D.RenderFrameIdentical) return;  // the lines are the last frame's
++    Skipped = false;
+     if (textureChanged || texPalChanged) {
+         if (TexInval && Textures.size() < 4096) InvalidateTextures(textureDirty.Data, texPalDirty.Data, textureChanged, texPalChanged);
+         else Textures.clear();  // (render.gengis_texinval keeps unused decodes while their VRAM stays: bounded here)
+@@ -760,6 +782,7 @@ void GengisRenderer3D::RenderFrame() {
+ // render.gengis_vbwait=0 (default at 3x and 4x) waits here for the conversion alone (doing it when no render thread
+ // has started it), and the bins may run on until the next frame's start at line 215 (or the 2D thread's row waits)
+ void GengisRenderer3D::FinishRendering() {
++    if (Pending) return;  // kms.ff_draw: this frame's picture was never asked for: nothing was started to wait for
+     if (!VbConvOnly) { WaitAll(); return; }
+     while (Converted.load(std::memory_order_acquire) != 2) {
+         if (Converted.load(std::memory_order_acquire) == 0 && RenderOne(true)) continue;   // (converts, then draws one)
+@@ -796,6 +819,7 @@ const u32* GengisRenderer3D::GetQuarter(int line, int q) {
+         memset(sc, 0, sizeof Scrolled[0]);
+         return sc;
+     }
++    if (Pending) StartPending();  // (kms.ff_draw: this frame's picture, drawn when its first line asks for it)
+     if (line < GX_H) WaitBin((unsigned)line / (GX_BL / Sub));  // (the same bin at 2x: 2 * GX_BL rows a bin)
+     else line = GX_H - 1;
+     const u32* raw = QuarterRow(line, q);  // (line < GX_H here)
+diff --git a/bananads/src/gengis_renderer.h b/bananads/src/gengis_renderer.h
+index 5dc92bc..e490c5e 100644
+--- a/bananads/src/gengis_renderer.h
++++ b/bananads/src/gengis_renderer.h
+@@ -66,6 +66,9 @@ public:
+     void RenderBin(unsigned b, uint32_t* dst);
+     static int Stats;  // render.gengis_stats: a [gengis-stats] line every N rendered frames (0: off)
+     static int Nice;  // sched.gengis_nice: the workers' nice value (0: the default)
++    // kms.ff_draw: while fast-forwarding, a frame's picture is started when a line asks for it (the next frame's
++    // first line) instead of at its own line 215, so a frame that isn't drawn costs no 3D at all
++    static bool LazyStart;
+     // render.gengis_ab (a device measurement aid, default off): a list of modes the renderer cycles through every
+     // render.gengis_ab_secs seconds, logged as "[gengis] ab mode N" (the kms.stats windows between two such lines ran
+     // in that mode): N >= 1 render threads take part, 0 = no rasterization (the 3D layer keeps its last frame: wrong
+@@ -96,7 +99,8 @@ public:
+     // render.3d_wait2d: GetQuarter's row without waiting for its bin (when QuarterRows holds), the render that will
+     // draw it, and a wait for that render's bin of a line, for the 2D thread (the bin drawn by then, or a later
+     // render's: those go into the other buffer). The emulator's thread then waits for the frame only at VBlank.
+-    const melonDS::u32* QuarterRow(int line, int q) const {
++    const melonDS::u32* QuarterRow(int line, int q) {
++        if (Pending) StartPending();  // (kms.ff_draw: this frame's picture, drawn when its first line asks for it)
+         if (line >= GX_H) line = GX_H - 1;
+         if (Scale_ >= 3) return Out + (Scale_ * line + q / Scale_) * Scale_ * GX_W + (q % Scale_) * GX_W;  // (3x, 4x: 9, 16)
+         return Scale_ == 2 ? Out + (2 * line + (q >> 1)) * 2 * GX_W + (q & 1) * GX_W : Out + line * GX_W;
+@@ -161,6 +165,9 @@ private:
+     std::atomic<unsigned> Done[8 * GX_NBINS];   // (up to 8 units a frame bin: render.gengis_units=3)
+     std::atomic<int> Converted{2};  // the frame's conversion: 0 to do, 1 being done, 2 done
+     unsigned Gen = 0;
++    void StartPending();  // the frame RenderFrame() announced: converted and drawn from the memory as it is now
++    bool Pending = false;  // kms.ff_draw: RenderFrame() announced a picture nothing has asked for yet
++    bool Skipped = false;  // ...and one was dropped: the next picture is drawn even when GPU3D calls it identical
+     std::mutex M;
+     std::condition_variable Wake, WakeLate, BinDone, ConvDone;  // WakeLate: the render threads past Active (render.gengis_wake)
+      // ConvDone: the frame's conversion finished (a waiter blocks, no spin)
+diff --git a/bananads/tests/ffdraw_test.cpp b/bananads/tests/ffdraw_test.cpp
+new file mode 100644
+index 0000000..639de60
+--- /dev/null
++++ b/bananads/tests/ffdraw_test.cpp
+@@ -0,0 +1,93 @@
++// Which frames fast-forward draws (src/ffdraw.h, kms.ff_draw): every frame at normal speed and with "every"; one a
++// refresh (or every two) while fast-forwarding, whatever the frames' own length; always the first frame, a forced
++// one and one a display capture reads.
++#include <cstdio>
++#include <string>
++
++#include "ffdraw.h"
++
++using namespace bananads;
++
++static int fails = 0;
++#define CHECK(c)                                                         \
++    do {                                                                 \
++        if (!(c)) {                                                      \
++            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); \
++            fails++;                                                     \
++        }                                                                \
++    } while (0)
++
++// The frames a run draws: one every `frame_us`, starting a second into the run (the clock is never 0 there, as
++// "no frame drawn yet" is 0), `frames` of them.
++static int drawn(FfDraw mode, bool ff, long long frame_us, int frames, double period_us = 16666.7, bool capture = false) {
++    const long long every = ff_draw_every_us(mode, period_us);
++    const long long t0 = 1000000;
++    long long last = 0;
++    int n = 0;
++    for (int i = 0; i < frames; i++) {
++        const long long now = t0 + (long long)i * frame_us;
++        if (ff_draw_frame(mode, ff, now, last, every, false, capture)) {
++            n++;
++            last = now;
++        }
++    }
++    return n;
++}
++
++int main() {
++    // the setting's text
++    CHECK(ff_draw_of("every") == FfDraw::Every);
++    CHECK(ff_draw_of("half") == FfDraw::Half);
++    CHECK(ff_draw_of("refresh") == FfDraw::Refresh);
++    CHECK(ff_draw_of("") == FfDraw::Refresh);
++    CHECK(ff_draw_of("1") == FfDraw::Refresh);
++
++    // how long after a drawn frame the next one may be drawn
++    CHECK(ff_draw_every_us(FfDraw::Every, 16666.7) == 0);
++    CHECK(ff_draw_every_us(FfDraw::Refresh, 16666.7) == 15000);
++    CHECK(ff_draw_every_us(FfDraw::Half, 16666.7) == 30000);
++
++    // normal speed: every frame, whatever the setting
++    for (FfDraw m : {FfDraw::Every, FfDraw::Refresh, FfDraw::Half}) {
++        CHECK(drawn(m, false, 16666, 60) == 60);
++        CHECK(drawn(m, false, 5555, 60) == 60);
++    }
++
++    // "every": as before
++    CHECK(drawn(FfDraw::Every, true, 5555, 60) == 60);
++
++    // 3x (a frame every 5.56 ms): one in three, 60 a second; 2x: one in two; Max at Mario Kart DS's 8.7 ms a frame:
++    // one in two
++    CHECK(drawn(FfDraw::Refresh, true, 5555, 60) == 20);
++    CHECK(drawn(FfDraw::Refresh, true, 8333, 60) == 30);
++    CHECK(drawn(FfDraw::Refresh, true, 8700, 60) == 30);
++    // ...and one a refresh either way, whatever the frames' own length (the threshold is nine tenths of one, so a
++    // frame a little under a third of a refresh doesn't beat between two and three frames)
++    CHECK(drawn(FfDraw::Refresh, true, 5000, 60) == 20);
++    CHECK(drawn(FfDraw::Refresh, true, 6000, 60) == 20);
++
++    // "half": one every two refreshes (30 a second: 1 in 6 at 3x, 1 in 4 at 2x)
++    CHECK(drawn(FfDraw::Half, true, 5555, 60) == 10);
++    CHECK(drawn(FfDraw::Half, true, 8333, 60) == 15);
++
++    // a run barely faster than real time draws every frame (15.1 ms a frame is over the threshold)
++    CHECK(drawn(FfDraw::Refresh, true, 15100, 60) == 60);
++
++    // the first frame, a forced one and a captured one are always drawn
++    const long long every = ff_draw_every_us(FfDraw::Refresh, 16666.7);
++    CHECK(ff_draw_frame(FfDraw::Refresh, true, 1000000, 0, every, false, false));
++    CHECK(ff_draw_frame(FfDraw::Refresh, true, 1005000, 0, every, true, false));
++    CHECK(ff_draw_frame(FfDraw::Refresh, true, 1005000, 0, every, false, true));
++    // ...and one that is none of them, 5 ms after a drawn frame, is not; 16 ms after one, it is
++    CHECK(!ff_draw_frame(FfDraw::Refresh, true, 1005000, 1000000, every, false, false));
++    CHECK(ff_draw_frame(FfDraw::Refresh, true, 1016000, 1000000, every, false, false));
++    // a capture in every frame draws every frame, whatever the speed
++    CHECK(drawn(FfDraw::Refresh, true, 5555, 60, 16666.7, true) == 60);
++
++    if (fails) {
++        fprintf(stderr, "%d check(s) failed\n", fails);
++        return 1;
++    }
++    printf("ffdraw: all checks passed\n");
++    return 0;
++}

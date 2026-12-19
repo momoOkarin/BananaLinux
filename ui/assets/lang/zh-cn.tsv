@@ -210,6 +210,10 @@ settings		Frame pacing	帧同步
 settings		Panels runs the DS at the panels' 60 Hz, a new frame every refresh (0.3% fast, the sound matched). DS rate keeps the DS's own 59.83 Hz, a frame shown twice every ~6 s.	面板：以屏幕的 60 Hz 运行 DS，每次刷新输出新帧（快 0.3%，声音同步）。DS 帧率：保持 DS 原生的 59.83 Hz，约每 6 秒重复显示一帧。
 settings		Panels	面板
 settings		DS rate	DS 帧率
+settings		Fast-forward sound	快进声音
+settings		What a DS game sounds like while fast-forwarding.	DS 游戏快进时的声音效果。
+settings		The game's sound plays on, sped up with the game, at its own pitch.	游戏声音继续播放，随游戏一起加速，但音调不变。
+settings		Silent while fast-forwarding.	快进时静音。
 # (the low latency rows below are a draft, not Majirefy's: for them to check)
 settings		Low latency (experimental)	低延迟（实验性）
 settings		Experimental. On: no frame queue, each frame ready just before the panels' next refresh: a press shows about two refreshes sooner. Run-ahead also runs 1 or 2 frames ahead and back every frame, so the game answers sooner than its own lag; it needs twice the CPU or more (light 2D games at 1x) and turns itself off where it doesn't fit.	实验性功能。开：无帧队列，每帧在屏幕下次刷新前刚好就绪：按键约提前两次刷新显示。Run-ahead 还会每帧向前预跑 1 或 2 帧再回退，使游戏响应早于自身延迟；它需要两倍或更多 CPU（1x 下的轻量 2D 游戏），并在不适用处自动关闭。
