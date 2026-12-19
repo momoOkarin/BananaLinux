@@ -1,7 +1,7 @@
 From 3ec315a0ba57e75eeb9c64db99481a5d70bb128b Mon Sep 17 00:00:00 2001
 From: BananaDS <bananads@localhost>
 Date: Sat, 19 Dec 2026 16:00:00 +0000
-Subject: [PATCH 29/32] FPS counter: its reading as a line through two seconds
+Subject: [PATCH 29/33] FPS counter: its reading as a line through two seconds
  of the emulator's own frame times (src/ratefit.h), and its test (draft: no
  issue number yet)
 
